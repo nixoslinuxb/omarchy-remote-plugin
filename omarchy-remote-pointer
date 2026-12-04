@@ -17,6 +17,7 @@ Requests on the unix socket (one JSON object per connection):
 import fcntl
 import json
 import os
+import signal
 import socket
 import struct
 import time
@@ -160,6 +161,31 @@ def emit(fd, event_type, code, value):
     os.write(fd, struct.pack("llHHi", 0, 0, event_type, code, value))
 
 
+# Buttons currently pressed by the phone. If the service goes away mid-drag the
+# physical cursor would stay "held down", so every exit path releases them.
+HELD = set()
+
+
+def press(fd, button):
+    emit(fd, EV_KEY, button, 1)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    HELD.add(button)
+
+
+def release(fd, button):
+    emit(fd, EV_KEY, button, 0)
+    emit(fd, EV_SYN, SYN_REPORT, 0)
+    HELD.discard(button)
+
+
+def release_all(fd):
+    for button in list(HELD):
+        try:
+            release(fd, button)
+        except OSError:
+            HELD.discard(button)
+
+
 def read_request(connection):
     """Read one newline-terminated JSON object from a stream socket."""
     data = bytearray()
@@ -187,6 +213,17 @@ def main():
     fd = open_device()
     hypr = Hypr()
     time.sleep(0.5)
+
+    # SIGTERM from the service, or Ctrl+C during a manual run: never leave a
+    # button stuck down.
+    def on_signal(_signum, _frame):
+        try:
+            release_all(fd)
+        finally:
+            raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
 
     server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     server.bind(SOCKET)
@@ -233,22 +270,22 @@ def main():
                             emit(fd, EV_REL, REL_WHEEL, -ticks)
                             emit(fd, EV_SYN, SYN_REPORT, 0)
                         reply = {"ok": True, "ticks": ticks}
+                    elif op == "release":
+                        # The service is stopping: drop every held button.
+                        release_all(fd)
+                        reply = {"ok": True, "released": True}
                     else:
                         button = BUTTONS.get(str(request.get("button", "left")), BTN_LEFT)
                         if op == "down":
-                            emit(fd, EV_KEY, button, 1)
-                            emit(fd, EV_SYN, SYN_REPORT, 0)
+                            press(fd, button)
                             reply = {"ok": True}
                         elif op == "up":
-                            emit(fd, EV_KEY, button, 0)
-                            emit(fd, EV_SYN, SYN_REPORT, 0)
+                            release(fd, button)
                             reply = {"ok": True}
                         elif op == "click":
-                            emit(fd, EV_KEY, button, 1)
-                            emit(fd, EV_SYN, SYN_REPORT, 0)
+                            press(fd, button)
                             time.sleep(0.04)
-                            emit(fd, EV_KEY, button, 0)
-                            emit(fd, EV_SYN, SYN_REPORT, 0)
+                            release(fd, button)
                             reply = {"ok": True}
                 except (OSError, TypeError, ValueError):
                     reply = {"ok": False}
@@ -258,6 +295,10 @@ def main():
                 except OSError:
                     pass
     finally:
+        try:
+            release_all(fd)
+        except OSError:
+            pass
         fcntl.ioctl(fd, UI_DEV_DESTROY)
         os.close(fd)
         for path in (SOCKET, PIDFILE):

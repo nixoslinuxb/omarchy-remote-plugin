@@ -1474,6 +1474,9 @@ class Handler(BaseHTTPRequestHandler):
             with open(DISCONNECT_FILE, "w", encoding="utf-8") as handle:
                 handle.write(str(int(time.time())))
             touch_client()
+            # Stop the pointer before answering, so a held button is released
+            # even though this process is the one going away.
+            release_pointer()
             self._send(200, {"ok": True})
             threading.Thread(target=shutdown_soon, daemon=True).start()
             return
@@ -1777,12 +1780,42 @@ def serve(bind, port):
         pass
     finally:
         httpd.server_close()
+        # Covers stop, the phone's Disconnect, and a crash: the uinput daemon
+        # must never outlive the service that owns it.
+        release_pointer()
         for path in (PID_FILE, STATE_FILE, os.path.join(RUNTIME, "presence.json"),
                      os.path.join(RUNTIME, "token")):
             try:
                 os.unlink(path)
             except FileNotFoundError:
                 pass
+
+
+def release_pointer():
+    """Release any held button and stop the pointer daemon.
+
+    Called from every exit path, not only `stop`: the phone's Disconnect hits
+    `/api/disconnect`, which ends the HTTPS process while the daemon lives in its
+    own session. Without this the desktop could keep a button pressed.
+    """
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1.0)
+            client.connect(POINTER_SOCKET)
+            client.sendall(b'{"op":"release"}\n')
+            client.recv(256)
+    except OSError:
+        pass
+    try:
+        with open(POINTER_PID, encoding="utf-8") as handle:
+            pointer_pid = int(handle.read().strip())
+        if pid_matches(pointer_pid, "omarchy-remote-pointer"):
+            os.kill(pointer_pid, 15)
+    except (OSError, ValueError):
+        pass
+    if shutil.which("systemctl"):
+        subprocess.run(["systemctl", "--user", "stop", "omarchy-remote-pointer"],
+                       capture_output=True, timeout=5)
 
 
 def shutdown_soon():
@@ -1865,16 +1898,7 @@ def cmd_stop(_args):
         os.unlink(CLIPBOARD_OUT)
     except FileNotFoundError:
         pass
-    try:
-        with open(POINTER_PID, encoding="utf-8") as handle:
-            pointer_pid = int(handle.read().strip())
-        if pid_matches(pointer_pid, "omarchy-remote-pointer"):
-            os.kill(pointer_pid, 15)
-    except (OSError, ValueError):
-        pass
-    if shutil.which("systemctl"):
-        subprocess.run(["systemctl", "--user", "stop", "omarchy-remote-pointer"],
-                       capture_output=True, timeout=5)
+    release_pointer()
     print(f"{APP}: stopped")
     return 0
 
