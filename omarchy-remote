@@ -531,6 +531,10 @@ def set_clipboard(text):
 
 POINTER_SOCKET = os.path.join(RUNTIME, "pointer.sock")
 POINTER_PID = os.path.join(RUNTIME, "pointer.pid")
+# Pointer requests are serialized, and teardown closes the door so a request
+# cannot start (or restart the daemon) while the service is going away.
+POINTER_LOCK = threading.Lock()
+POINTER_CLOSED = threading.Event()
 
 
 def _pointer_bin():
@@ -622,21 +626,36 @@ def pointer_running():
 
 def ensure_pointer():
     """Start the virtual pointer daemon once; it lives with the service."""
+    if POINTER_CLOSED.is_set():
+        return False
     if pointer_running():
         return True
     if not os.path.exists(POINTER_BIN):
         return False
     try:
+        # The daemon watches this PID, so it releases its buttons and exits even
+        # if the service dies without running any cleanup (SIGKILL, OOM).
+        parent = str(os.getpid())
         runner = shutil.which("systemd-run")
+        started = False
         if runner:
-            subprocess.run(
+            unit = os.environ.get("OMARCHY_REMOTE_POINTER_UNIT",
+                                  "omarchy-remote-pointer")
+            result = subprocess.run(
                 [runner, "--user", "--collect", "--quiet",
-                 "--unit=omarchy-remote-pointer",
+                 f"--unit={unit}",
                  "--description=omarchy-remote pointer",
-                 sys.executable, POINTER_BIN],
+                 # Keep the daemon in the same runtime directory even when the
+                 # user manager exports a different XDG_RUNTIME_DIR.
+                 f"--setenv=XDG_RUNTIME_DIR={os.environ.get('XDG_RUNTIME_DIR', '')}",
+                 sys.executable, POINTER_BIN, "--parent-pid", parent],
                 capture_output=True, timeout=10)
-        else:
-            subprocess.Popen([sys.executable, POINTER_BIN],
+            started = result.returncode == 0
+        if not started:
+            # No reachable user manager (or systemd-run refused): a plain child
+            # in its own session still exits when the parent dies, because the
+            # daemon watches the parent PID.
+            subprocess.Popen([sys.executable, POINTER_BIN, "--parent-pid", parent],
                              stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL,
@@ -652,27 +671,37 @@ def ensure_pointer():
 
 def pointer_command(request):
     import socket as _socket
-    if not ensure_pointer():
+    # Teardown wins: once the service starts shutting down no new pointer work
+    # is admitted, and the lock makes sure a request already in flight is either
+    # finished or abandoned before the release is sent.
+    if POINTER_CLOSED.is_set():
         return None
-    payload = json.dumps(request).encode("utf-8") + b"\n"
-    last_error = None
-    for attempt in range(8):
-        try:
-            with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as client:
-                client.settimeout(3)
-                client.connect(POINTER_SOCKET)
-                client.sendall(payload)
-                reply = client.recv(4096).decode("utf-8", "replace").strip()
-            if not reply:
-                last_error = "empty reply"
-                continue
-            return json.loads(reply)
-        except (OSError, ValueError) as error:
-            last_error = error
-            time.sleep(0.15 if attempt < 4 else 0.4)
-    if last_error is not None:
-        print(f"omarchy-remote: pointer failed: {last_error}", flush=True)
-    return None
+    with POINTER_LOCK:
+        if POINTER_CLOSED.is_set():
+            return None
+        if not ensure_pointer():
+            return None
+        payload = json.dumps(request).encode("utf-8") + b"\n"
+        last_error = None
+        for attempt in range(8):
+            try:
+                with _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM) as client:
+                    client.settimeout(3)
+                    client.connect(POINTER_SOCKET)
+                    client.sendall(payload)
+                    reply = client.recv(4096).decode("utf-8", "replace").strip()
+                if not reply:
+                    last_error = "empty reply"
+                    continue
+                return json.loads(reply)
+            except (OSError, ValueError) as error:
+                last_error = error
+                if POINTER_CLOSED.is_set():
+                    return None
+                time.sleep(0.15 if attempt < 4 else 0.4)
+        if last_error is not None:
+            print(f"omarchy-remote: pointer failed: {last_error}", flush=True)
+        return None
 
 
 KEY_MODIFIERS = {"ctrl": "ctrl", "shift": "shift", "alt": "alt", "super": "logo"}
@@ -1792,30 +1821,41 @@ def serve(bind, port):
 
 
 def release_pointer():
-    """Release any held button and stop the pointer daemon.
+    """Stop admitting pointer work, release held buttons, stop the daemon.
 
     Called from every exit path, not only `stop`: the phone's Disconnect hits
     `/api/disconnect`, which ends the HTTPS process while the daemon lives in its
-    own session. Without this the desktop could keep a button pressed.
+    own session. A service that is killed hard never reaches this, which is why
+    the daemon also watches the parent PID.
     """
+    POINTER_CLOSED.set()
+    # Wait for a request that is already talking to the daemon, then send the
+    # release ourselves; a bounded wait keeps teardown from hanging.
+    acquired = POINTER_LOCK.acquire(timeout=3)
     try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-            client.settimeout(1.0)
-            client.connect(POINTER_SOCKET)
-            client.sendall(b'{"op":"release"}\n')
-            client.recv(256)
-    except OSError:
-        pass
-    try:
-        with open(POINTER_PID, encoding="utf-8") as handle:
-            pointer_pid = int(handle.read().strip())
-        if pid_matches(pointer_pid, "omarchy-remote-pointer"):
-            os.kill(pointer_pid, 15)
-    except (OSError, ValueError):
-        pass
-    if shutil.which("systemctl"):
-        subprocess.run(["systemctl", "--user", "stop", "omarchy-remote-pointer"],
-                       capture_output=True, timeout=5)
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.settimeout(1.0)
+                client.connect(POINTER_SOCKET)
+                client.sendall(b'{"op":"release"}\n')
+                client.recv(256)
+        except OSError:
+            pass
+        try:
+            with open(POINTER_PID, encoding="utf-8") as handle:
+                pointer_pid = int(handle.read().strip())
+            if pid_matches(pointer_pid, "omarchy-remote-pointer"):
+                os.kill(pointer_pid, 15)
+        except (OSError, ValueError):
+            pass
+        if shutil.which("systemctl"):
+            subprocess.run(["systemctl", "--user", "stop",
+                            os.environ.get("OMARCHY_REMOTE_POINTER_UNIT",
+                                           "omarchy-remote-pointer")],
+                           capture_output=True, timeout=5)
+    finally:
+        if acquired:
+            POINTER_LOCK.release()
 
 
 def shutdown_soon():
