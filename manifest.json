@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "yhcramo.remote",
   "name": "Phone Remote",
-  "version": "1.1.6",
+  "version": "1.1.7",
   "author": "yhcramo",
-  "description": "Control this computer from an Android phone: media, trackpad, keyboard, clipboard, files and messaging notifications over a paired LAN connection",
+  "description": "Turn an Android phone into a trackpad, media remote, keyboard, clipboard and notification hub for this desktop — with file transfer, phone mirroring and QR pairing over your own Wi-Fi",
   "kinds": [
     "bar-widget"
   ],
@@ -13,7 +13,7 @@
   },
   "barWidget": {
     "displayName": "Phone Remote",
-    "description": "Media, trackpad, clipboard and messages from a paired phone",
+    "description": "Trackpad, media, keyboard, clipboard and messages, plus file transfer",
     "category": "System",
     "allowMultiple": false
   }
