@@ -42,8 +42,11 @@ def local_request(method, path, payload=None):
     # browser-style trust check cannot apply to a fresh self-signed cert.
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
+    # Talk to the exact address the service bound to: on a normal install that
+    # is the LAN address, and 127.0.0.1 is not listening.
     connection = http.client.HTTPSConnection(
-        "127.0.0.1", int(state.get("port") or 8765), context=context, timeout=15)
+        state.get("bind") or "127.0.0.1", int(state.get("port") or 8765),
+        context=context, timeout=15)
     headers = {"X-Token": token}
     body = None
     if payload is not None:

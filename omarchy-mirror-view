@@ -47,8 +47,10 @@ def local_connection(timeout=15):
     context = ssl.create_default_context()
     context.check_hostname = False
     context.verify_mode = ssl.CERT_NONE
+    # Talk to the exact address the service bound to: on a normal install that
+    # is the LAN address, and 127.0.0.1 is not listening.
     return http.client.HTTPSConnection(
-        "127.0.0.1", int(state.get("port") or 8765),
+        state.get("bind") or "127.0.0.1", int(state.get("port") or 8765),
         context=context, timeout=timeout), token
 
 
