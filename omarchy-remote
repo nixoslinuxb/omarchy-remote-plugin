@@ -1080,7 +1080,6 @@ MIRROR_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                           "omarchy-mirror")
 MIRROR_VIEW_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                "omarchy-mirror-view")
-MIRROR_STOP = object()
 
 
 class MirrorSession:
@@ -1105,28 +1104,39 @@ class MirrorSession:
         self.view_only = False
         self.info = {}
         self.lock = threading.Lock()
+        # Bumped on every start/stop. A reader that was blocked when the
+        # session ended sees a different generation and leaves; a reader that
+        # starts later belongs to the new generation and never sees a stale
+        # "stop" from the previous one. Queue sentinels did exactly that and
+        # killed the next session immediately.
+        self.generation = 0
+        # Bumped when the phone starts sending a different frame size (rotation,
+        # a decoder that joined late). Only the video path cares: the viewer
+        # reconnects and asks for the new size, while input keeps flowing.
+        self.video_epoch = 0
+        # Diagnostics for the window title and for /api/state.
+        self.stats = {}
 
-    def reset_queues(self):
+    def drain(self, which):
+        target = self.video if which == "video" else self.input
         while True:
             try:
-                self.video.get_nowait()
+                target.get_nowait()
             except queue.Empty:
-                break
-        while True:
-            try:
-                self.input.get_nowait()
-            except queue.Empty:
-                break
+                return
 
     def start(self, view_only=False):
         with self.lock:
             if self.requested and self.viewer and self.viewer.poll() is None:
                 return True
             self.view_only = view_only
-            self.reset_queues()
+            self.generation += 1
+            self.drain("video")
+            self.drain("input")
             self.requested = True
             self.streaming = False
             self.info = {}
+            self.stats = {"since": int(time.time()), "generation": self.generation}
             command = [sys.executable, MIRROR_VIEW_BIN,
                        "--parent-pid", str(os.getpid())]
             if view_only:
@@ -1150,13 +1160,8 @@ class MirrorSession:
         with self.lock:
             self.requested = False
             self.streaming = False
+            self.generation += 1
             viewer, self.viewer = self.viewer, None
-            # Wake any request thread parked on a queue.
-            for q in (self.video, self.input):
-                try:
-                    q.put_nowait(MIRROR_STOP)
-                except queue.Full:
-                    pass
         if viewer is not None and viewer.poll() is None:
             try:
                 viewer.terminate()
@@ -1182,11 +1187,24 @@ class MirrorSession:
             return
         self.input.put(json.dumps(payload, separators=(",", ":")) + "\n")
 
+    def adopt_info(self, info):
+        """Record the incoming stream's frame size, restarting the viewer if it
+        is a different geometry than the one being decoded."""
+        old = (self.info.get("w"), self.info.get("h"))
+        new = (info.get("w"), info.get("h"))
+        self.info = info
+        if old != new:
+            self.video_epoch += 1
+            # Anything still queued belongs to the old geometry.
+            self.drain("video")
+
     def state(self):
         return {"requested": self.requested,
                 "streaming": self.streaming,
                 "viewOnly": self.view_only,
                 "info": self.info,
+                "videoEpoch": self.video_epoch,
+                "stats": self.stats,
                 "control": MirrorControl.available()}
 
 
@@ -1512,49 +1530,62 @@ class Handler(BaseHTTPRequestHandler):
     def _mirror_video_in(self):
         """Receives the phone's H.264 and hands it to the local viewer."""
         self.connection.settimeout(None)
+        generation = MIRROR.generation
         MIRROR.streaming = True
         got_header = False
+        chunks = 0
+        total = 0
+        reason = "eof"
         try:
             for chunk in self._read_chunked():
+                if MIRROR.generation != generation:
+                    # The session was closed under us; drop the rest quietly.
+                    reason = "session ended"
+                    break
                 if not got_header:
                     # The first chunk always starts with the stream header.
                     newline = chunk.find(b"\n")
                     if newline >= 0:
                         try:
-                            MIRROR.info = json.loads(chunk[:newline] or b"{}")
+                            info = json.loads(chunk[:newline] or b"{}")
                         except ValueError:
-                            MIRROR.info = {}
+                            info = {}
+                        MIRROR.adopt_info(info)
                         got_header = True
                         chunk = chunk[newline + 1:]
                     else:
                         continue
                 if chunk:
                     MIRROR.push_video(chunk)
-        except (OSError, ValueError):
-            pass
+                    chunks += 1
+                    total += len(chunk)
+        except (OSError, ValueError) as error:
+            reason = f"{error.__class__.__name__}: {error}"
+        except Exception as error:  # noqa: BLE001 - never lose the reason
+            reason = f"unexpected {error.__class__.__name__}: {error}"
         finally:
-            MIRROR.streaming = False
-            try:
-                MIRROR.video.put_nowait(MIRROR_STOP)
-            except queue.Full:
-                pass
+            if MIRROR.generation == generation:
+                MIRROR.streaming = False
+                MIRROR.stats.update({"end": reason, "chunks": chunks, "bytes": total,
+                                     "ended": int(time.time())})
+                print(f"omarchy-remote: mirror upload ended: {reason} "
+                      f"({chunks} chunks, {total} bytes)", flush=True)
         return self._send(200, {"ok": True})
 
     def _mirror_video_out(self):
         """Serves the phone's stream to the mirror window on this computer."""
         if not MIRROR.requested:
             return self._send(409, {"error": "no mirror session"})
+        generation = MIRROR.generation
+        epoch = MIRROR.video_epoch
         self._begin_chunked("video/h264")
         try:
-            while True:
+            while (MIRROR.requested and MIRROR.generation == generation
+                   and MIRROR.video_epoch == epoch):
                 try:
-                    item = MIRROR.video.get(timeout=1.0)
+                    item = MIRROR.video.get(timeout=0.5)
                 except queue.Empty:
-                    if not MIRROR.requested:
-                        break
                     continue
-                if item is MIRROR_STOP:
-                    break
                 self._write_chunk(item)
         except (OSError, BrokenPipeError):
             pass
@@ -1567,19 +1598,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _mirror_input_out(self):
         """Streams input events to the phone as newline-delimited JSON."""
+        generation = MIRROR.generation
         self._begin_chunked("application/x-ndjson")
         try:
-            while True:
+            while MIRROR.requested and MIRROR.generation == generation:
                 try:
                     line = MIRROR.input.get(timeout=5.0)
                 except queue.Empty:
-                    if not MIRROR.requested:
-                        break
                     # Blank lines keep the socket warm and cost nothing.
                     self._write_chunk(b"\n")
                     continue
-                if line is MIRROR_STOP:
-                    break
                 self._write_chunk(line.encode("utf-8"))
         except (OSError, BrokenPipeError):
             pass

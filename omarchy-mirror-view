@@ -32,11 +32,36 @@ RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-remot
 STATE_FILE = os.path.join(RUNTIME, "state.json")
 TOKEN_FILE = os.path.join(RUNTIME, "token")
 TITLE = "Phone Mirror"
+LOG_FILE = os.path.join(RUNTIME, "mirror-view.log")
+
+
+def log(message):
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(f"{time.strftime('%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
 
 # Decode width. The phone's own resolution is far larger than the window and a
 # raw frame is three bytes per pixel: this keeps a frame near 3 MB while still
 # being sharp at the default window size.
-DECODE_WIDTH = 720
+DECODE_WIDTH = 540
+
+
+def hardware_decoders():
+    """ffmpeg's hardware acceleration backends on this computer.
+
+    Decoding a 1220x2712 stream in software keeps two cores busy for as long as
+    the window is open. Every desktop that runs this has some GPU decode path,
+    so ask ffmpeg once what it can use and prefer it.
+    """
+    try:
+        result = subprocess.run(["ffmpeg", "-hide_banner", "-hwaccels"],
+                                capture_output=True, text=True, timeout=10)
+        listed = {line.strip().lower() for line in result.stdout.splitlines()}
+        return listed
+    except (OSError, subprocess.SubprocessError):
+        return set()
 
 
 def local_connection(timeout=15):
@@ -69,9 +94,9 @@ def stream_info():
         info = (body.get("mirror") or {}).get("info") or {}
         width = int(info.get("w") or 0)
         height = int(info.get("h") or 0)
-        return (width, height) if width > 0 and height > 0 else (0, 0)
+        return info if width > 0 and height > 0 else {}
     except (OSError, ValueError, http.client.HTTPException):
-        return (0, 0)
+        return {}
 
 
 class InputSender:
@@ -121,49 +146,81 @@ class Stream:
         while not self.stop.is_set():
             try:
                 self._one_session()
-            except (OSError, http.client.HTTPException, ValueError):
-                pass
+            except Exception as error:  # noqa: BLE001 - the window must survive
+                log(f"session error: {error.__class__.__name__}: {error}")
             if not self.stop.is_set():
                 time.sleep(0.6)
 
     def _one_session(self):
         # Wait for the phone to start: the window may be opened moments before
         # the capture begins, and there is nothing to decode until it does.
-        width = height = 0
+        info = {}
         for _ in range(60):
             if self.stop.is_set():
                 return
-            width, height = stream_info()
-            if width > 0 and height > 0:
+            info = stream_info()
+            if info:
                 break
             time.sleep(0.25)
+        width = int(info.get("w") or 0)
+        height = int(info.get("h") or 0)
         if width <= 0 or height <= 0:
+            log("no frame size from the service; waiting")
             return
 
+        log(f"connecting for {width}x{height}")
         connection, token = local_connection(timeout=None)
         connection.request("GET", "/api/mirror/video", headers={"X-Token": token})
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError(f"HTTP {response.status}")
+        log("stream open")
 
-        out_w = DECODE_WIDTH
-        out_h = int(height * out_w / width) // 2 * 2
+        # The frame size must be exactly what ffmpeg produces: the reader
+        # counts bytes, and a one-pixel disagreement leaves it waiting forever
+        # on a frame that never arrives (which looked like a frozen first
+        # image). Compute it here, in whole even numbers, and hand ffmpeg those
+        # same two numbers instead of letting it round on its own.
+        out_w = min(DECODE_WIDTH, width) // 2 * 2
+        out_h = max(2, int(round(height * out_w / width)) // 2 * 2)
         with self.lock:
             self.size = (out_w, out_h)
+        log(f"decoding to {out_w}x{out_h}")
 
+        source = "hevc" if str(info.get("codec", "h264")).lower() == "hevc" else "h264"
+        args = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                # Start decoding on the first keyframe instead of waiting for a
+                # probe buffer to fill: the phone already sent the headers.
+                "-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
+                "-probesize", "32", "-analyzeduration", "0"]
+        accelerators = hardware_decoders()
+        if "cuda" in accelerators:
+            args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        elif "vaapi" in accelerators:
+            args += ["-hwaccel", "vaapi", "-vaapi_device", "/dev/dri/renderD128",
+                     "-hwaccel_output_format", "vaapi"]
+        args += ["-f", source, "-i", "pipe:0", "-an"]
+        if "cuda" in accelerators:
+            # scale_cuda keeps the frame on the GPU, then the single download
+            # hands one RGBA frame to the window.
+            args += ["-vf", f"scale_cuda={out_w}:{out_h},"
+                            f"hwdownload,format=nv12,format=rgba"]
+        elif "vaapi" in accelerators:
+            args += ["-vf", f"scale_vaapi={out_w}:{out_h},"
+                            f"hwdownload,format=nv12,format=rgba"]
+        else:
+            args += ["-vf", f"scale={out_w}:{out_h}:flags=fast_bilinear"]
+        args += ["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]
+        log(f"decoder: {source} "
+            f"{'cuda' if 'cuda' in accelerators else 'vaapi' if 'vaapi' in accelerators else 'software'}"
+            f" {out_w}x{out_h}")
         process = subprocess.Popen(
-            ["ffmpeg", "-hide_banner", "-loglevel", "error",
-             # Start decoding on the first keyframe instead of waiting for a
-             # probe buffer to fill: the phone already sent SPS/PPS.
-             "-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
-             "-probesize", "32", "-analyzeduration", "0",
-             "-f", "h264", "-i", "pipe:0", "-an",
-             "-vf", f"scale={out_w}:trunc(ih*{out_w}/iw/2)*2:flags=fast_bilinear",
-             # RGBA, not RGB: a plain 24-bit texture is not a renderable
-             # format on every GPU, and the window then stays blank.
-             "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"],
+            args,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, bufsize=0)
+            stderr=subprocess.PIPE, bufsize=0)
+        # A decoder that stops mid-frame is the hardest failure to see; keep
+        # its stderr where the user (and a bug report) can find it.
+        threading.Thread(target=self._log_stderr, args=(process,), daemon=True).start()
 
         reader = threading.Thread(
             target=self._read_frames, args=(process, out_w, out_h), daemon=True)
@@ -177,6 +234,7 @@ class Stream:
                 process.stdin.write(chunk)
                 process.stdin.flush()
         finally:
+            log("stream closed")
             for stream in (process.stdin,):
                 try:
                     stream.close()
@@ -189,6 +247,12 @@ class Stream:
             reader.join(timeout=2)
             connection.close()
 
+    def _log_stderr(self, process):
+        for line in iter(process.stderr.readline, b""):
+            text = line.decode("utf-8", "replace").strip()
+            if text:
+                log(f"ffmpeg: {text}")
+
     def _read_frames(self, process, out_w, out_h):
         frame_bytes = out_w * out_h * 4
         view = memoryview(bytearray(frame_bytes))
@@ -196,12 +260,17 @@ class Stream:
         while not self.stop.is_set():
             # A pipe read returns whatever is available, not the requested
             # length, so a frame has to be assembled across several reads.
+            global_frames = getattr(self, "_count", 0)
             filled = 0
             while filled < frame_bytes:
                 count = stdout.readinto(view[filled:])
                 if not count:
+                    log("decoder closed")
                     return
                 filled += count
+            self._count = global_frames + 1
+            if self._count in (1, 2, 3) or self._count % 120 == 0:
+                log(f"decoded frame {self._count}")
             data = bytes(view)
             # Keep only the newest frame: a stalled UI must not build a backlog
             # that makes the mirror lag further and further behind.
@@ -218,28 +287,137 @@ class Stream:
                     pass
 
 
+PHONE_CSS = """
+window { background: transparent; }
+.phone-body {
+  background: linear-gradient(160deg, #33383e 0%, #1b1e21 45%, #111315 100%);
+  border-radius: 46px;
+  padding: 13px;
+  box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55),
+              inset 0 0 0 2px rgba(255, 255, 255, 0.10),
+              inset 0 0 0 7px rgba(0, 0, 0, 0.55);
+}
+.screen-clip { border-radius: 34px; background: #000000; }
+.punch-hole {
+  background: #04060a;
+  border-radius: 7px;
+  min-width: 14px;
+  min-height: 14px;
+  box-shadow: inset 0 0 0 1px rgba(120, 140, 160, 0.35);
+}
+.volume-key, .power-key {
+  background: linear-gradient(90deg, #2b3036, #171a1d);
+  border-radius: 3px;
+  min-width: 4px;
+}
+.loading-title { color: #c8d3ce; font-size: 13px; }
+.loading-sub { color: #7b8a83; font-size: 11px; }
+"""
+
+
 class MirrorWindow(Gtk.ApplicationWindow):
     def __init__(self, app, view_only=False):
         super().__init__(application=app, title=TITLE)
-        self.set_default_size(420, 900)
         self.view_only = view_only
         self.stream = Stream()
         self.sender = InputSender()
         self.pressed = False
         self.press_at = (0.0, 0.0)
         self.last_at = (0.0, 0.0)
+        self.shown_first_frame = False
+        # A phone-shaped window: the real aspect ratio is only known once the
+        # service reports the capture size, so start with a common 9:19.5 and
+        # resize when the number arrives.
+        self.device_size = (1080, 2340)
 
-        # Gtk.Picture, not a DrawingArea: on this GTK the draw func receives a
-        # cairo context rather than a GtkSnapshot, so append_texture is not
-        # available. A Picture keeps the texture at aspect ratio and scales it
-        # through the renderer.
+        # No title bar and no window buttons: the window is the phone.
+        self.set_decorated(False)
+        self.set_resizable(True)
+        # Some GTK themes still draw a header through the window handle; make
+        # sure there is none and the shadow stays inside our own frame.
+        self.set_hide_on_close(False)
+        provider = Gtk.CssProvider()
+        provider.load_from_data(PHONE_CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        # -- screen: a stack so the logo shows while the phone connects -------
         self.picture = Gtk.Picture()
         self.picture.set_can_shrink(True)
         self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
         self.picture.set_hexpand(True)
         self.picture.set_vexpand(True)
-        self.set_child(self.picture)
 
+        loading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        loading.set_halign(Gtk.Align.CENTER)
+        loading.set_valign(Gtk.Align.CENTER)
+        logo = Gtk.Image()
+        try:
+            logo.set_from_file(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                            "mirror-logo.svg"))
+        except (OSError, GLib.Error):
+            pass
+        logo.set_pixel_size(96)
+        logo.set_opacity(0.92)
+        spinner = Gtk.Spinner()
+        spinner.set_size_request(18, 18)
+        spinner.start()
+        title = Gtk.Label(label="Connecting to the phone…")
+        title.add_css_class("loading-title")
+        subtitle = Gtk.Label(label="Keep the phone unlocked for a moment")
+        subtitle.add_css_class("loading-sub")
+        loading.append(logo)
+        loading.append(spinner)
+        loading.append(title)
+        loading.append(subtitle)
+
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(260)
+        self.stack.add_named(loading, "loading")
+        self.stack.add_named(self.picture, "picture")
+        self.stack.set_visible_child_name("loading")
+        self.stack.add_css_class("screen-clip")
+
+        # -- the phone around the screen --------------------------------------
+        self.screen_overlay = Gtk.Overlay()
+        self.screen_overlay.set_child(self.stack)
+        self.camera = Gtk.Box()
+        self.camera.add_css_class("punch-hole")
+        self.camera.set_halign(Gtk.Align.CENTER)
+        self.camera.set_valign(Gtk.Align.START)
+        self.camera.set_margin_top(9)
+        self.camera.set_can_target(False)
+        self.screen_overlay.add_overlay(self.camera)
+
+        body = Gtk.Box()
+        body.add_css_class("phone-body")
+        body.append(self.screen_overlay)
+
+        overlay = Gtk.Overlay()
+        overlay.set_child(body)
+
+        # Side keys: real phones have them, and they sit at the very edge of the
+        # window, just outside the body's rounded corner.
+        keys = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        keys.set_halign(Gtk.Align.END)
+        keys.set_valign(Gtk.Align.START)
+        keys.set_margin_top(120)
+        keys.set_can_target(False)
+        for css, height in (("volume-key", 36), ("volume-key", 36), ("power-key", 58)):
+            key = Gtk.Box()
+            key.add_css_class(css)
+            key.set_size_request(4, height)
+            key.set_halign(Gtk.Align.END)
+            key.set_can_target(False)
+            keys.append(key)
+        if not self.device_size[0] > 0:
+            pass
+        overlay.add_overlay(keys)
+        self.set_child(overlay)
+
+        # -- input -------------------------------------------------------------
         motion = Gtk.EventControllerMotion()
         motion.connect("motion", self._on_motion)
         self.picture.add_controller(motion)
@@ -261,11 +439,99 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
         self.stream.start()
         GLib.timeout_add(15, self._tick)
+        self._size_to_device()
+        GLib.timeout_add(600, self._keep_above)
+
+    # -- window shape ---------------------------------------------------------
+
+    def _monitor(self):
+        try:
+            result = subprocess.run(["hyprctl", "monitors", "-j"],
+                                    capture_output=True, text=True, timeout=5)
+            for monitor in json.loads(result.stdout or "[]"):
+                if monitor.get("focused"):
+                    return int(monitor["width"]), int(monitor["height"])
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return 1920, 1080
+
+    def _size_to_device(self):
+        """Make the window the phone's real shape, bezel included.
+
+        A fixed 420x900 window cut the phone's own 9:19.5 screen into someone
+        else's proportions. The capture size is the truth; the bezel and the
+        window around it are derived from it.
+        """
+        width, height = self.device_size
+        if width <= 0 or height <= 0:
+            return
+        monitor_w, monitor_h = self._monitor()
+        bezel = 13
+        screen_h = min(int(monitor_h * 0.86), 1180)
+        screen_w = max(160, int(round(screen_h * width / height)))
+        while screen_w + 2 * bezel > monitor_w * 0.5 and screen_h > 300:
+            screen_h -= 20
+            screen_w = max(160, int(round(screen_h * width / height)))
+        win_w = screen_w + 2 * bezel
+        win_h = screen_h + 2 * bezel
+        self.win_size = (win_w, win_h)
+        self.set_default_size(win_w, win_h)
+        self._place(win_w, win_h)
+
+    def _hyprctl(self, *args):
+        """Ask Hyprland to float, size and pin this window.
+
+        hyprctl finds the compositor through XDG_RUNTIME_DIR; when the service
+        runs with a runtime directory that is not the login one, try the usual
+        location as well instead of silently doing nothing.
+        """
+        candidates = [os.environ.get("XDG_RUNTIME_DIR", "")]
+        fallback = f"/run/user/{os.getuid()}"
+        if fallback not in candidates:
+            candidates.append(fallback)
+        for runtime in candidates:
+            env = dict(os.environ)
+            if runtime:
+                env["XDG_RUNTIME_DIR"] = runtime
+            try:
+                result = subprocess.run(["hyprctl", *args], capture_output=True,
+                                        text=True, timeout=5, env=env)
+            except (OSError, subprocess.SubprocessError) as error:
+                log(f"hyprctl failed: {error}")
+                return
+            out = (result.stdout or "").strip()
+            if "Couldn't connect" not in out:
+                log(f"hyprctl {args[-1].split('(')[0][:34]}: {out[:80] or 'ok'}")
+                return
+        log(f"hyprctl could not reach the compositor: {out[:100]}")
+
+    def _place(self, win_w, win_h, pin=True):  # noqa: D401 - see below
+        """Float, size and pin the window; Hyprland owns geometry on Wayland."""
+        if not self.get_mapped():
+            log(f"place: not mapped yet ({win_w}x{win_h})")
+            return False
+        selector = f"pid:{os.getpid()}"
+        log(f"place: {win_w}x{win_h} for {selector}")
+        self._hyprctl("dispatch", f'hl.dsp.window.float({{window="{selector}", mode="on"}})')
+        self._hyprctl("dispatch",
+                      f'hl.dsp.window.resize({{window="{selector}", x={win_w}, y={win_h}}})')
+        self._hyprctl("dispatch",
+                      f'hl.dsp.window.center({{window="{selector}"}})')
+        if pin:
+            # Pinned in Hyprland means above every other window, which is what
+            # a phone mirror should be while you are using it.
+            self._hyprctl("dispatch", f'hl.dsp.window.pin({{window="{selector}"}})')
+        return False
+
+    def _keep_above(self):
+        size = getattr(self, "win_size", None)
+        if size:
+            self._place(size[0], size[1])
+        return False
 
     # -- geometry ---------------------------------------------------------
 
     def _draw_rect(self):
-        """Where the video is actually painted inside the widget."""
         out_w, out_h = self.stream.size
         if out_w <= 0 or out_h <= 0:
             return None
@@ -302,6 +568,13 @@ class MirrorWindow(Gtk.ApplicationWindow):
                     out_w, out_h, Gdk.MemoryFormat.R8G8B8A8_PREMULTIPLIED,
                     GLib.Bytes.new(newest), out_w * 4)
                 self.picture.set_paintable(texture)
+                if not self.shown_first_frame:
+                    self.shown_first_frame = True
+                    self.stack.set_visible_child_name("picture")
+        if out_w > 0 and out_h > 0 and (out_w, out_h) != self.device_size:
+            # The phone's real proportions, not a guess.
+            self.device_size = (out_w, out_h)
+            self._size_to_device()
         return True
 
     # -- input ------------------------------------------------------------
@@ -348,6 +621,10 @@ class MirrorWindow(Gtk.ApplicationWindow):
         if self.view_only:
             return False
         name = Gdk.keyval_name(keyval) or ""
+        control = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if control and name.lower() in ("w", "q"):
+            self.close()
+            return True
         special = {"Return": "enter", "KP_Enter": "enter",
                    "BackSpace": "delete", "Escape": "back"}
         if name in special:
@@ -371,6 +648,10 @@ class MirrorApp(Gtk.Application):
     def do_activate(self):
         window = MirrorWindow(self, view_only=self.view_only)
         window.present()
+        # Geometry and pinning need a mapped window; do it now and once more in
+        # case the compositor assigned the surface a moment later.
+        GLib.timeout_add(120, window._keep_above)
+        GLib.timeout_add(700, window._keep_above)
         if self.parent_pid:
             GLib.timeout_add_seconds(1, self._watch_parent)
 

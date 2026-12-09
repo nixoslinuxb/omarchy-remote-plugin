@@ -19,9 +19,10 @@ computer restarts.
   player/tab picker. The bar widget and the phone share one service.
 - **Mirror**: shows the phone's screen in its own window and drives it with this
   computer's mouse and keyboard — click to tap, drag to swipe, type to type.
-  No USB, no adb and no scrcpy: the phone captures its own screen, sends it over
-  the same paired TLS connection, and applies the computer's input through its
-  accessibility service.
+  No USB, no adb and no scrcpy: the phone captures its own screen with its
+  hardware H.265 encoder, sends it over the same paired TLS connection, and
+  applies the computer's input through its accessibility service. The window
+  decodes on the GPU when ffmpeg has one (cuda or vaapi).
 - **Shortcuts and typing**: the phone lists every Omarchy binding and runs it
   on this computer, and can also send in-app chords such as Ctrl+W or Ctrl+Tab
   to the focused window with `wtype`.
@@ -52,7 +53,9 @@ computer restarts.
   the service refuses to start otherwise)
 - `python3` with `python-gobject` (already present on Omarchy)
 - `openssl`, `qrencode`, `wl-clipboard`, PipeWire (`wpctl`)
-- `ffmpeg` for **Mirror** (decodes the phone's H.264 stream into the window)
+- `ffmpeg` for **Mirror**. It decodes the phone's H.265 (HEVC) stream and uses
+  the GPU where ffmpeg can: `cuda` (NVIDIA), `vaapi` (AMD/Intel) or, failing
+  both, the CPU. Check with `ffmpeg -hwaccels`.
 - Optional: `nautilus-python` for **Send to phone**
 - The Android app on a phone running Android 16 (API 36)
 - Both devices on the same network
