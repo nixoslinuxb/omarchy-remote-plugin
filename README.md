@@ -17,8 +17,11 @@ computer restarts.
 
 - **Media**: play/pause, next/previous, seek, volume, mute, album art, and a
   player/tab picker. The bar widget and the phone share one service.
-- **Mirror**: mirrors the phone into a window and drives it with this computer's
-  keyboard and mouse (scrcpy over USB or Wi-Fi adb).
+- **Mirror**: shows the phone's screen in its own window and drives it with this
+  computer's mouse and keyboard — click to tap, drag to swipe, type to type.
+  No USB, no adb and no scrcpy: the phone captures its own screen, sends it over
+  the same paired TLS connection, and applies the computer's input through its
+  accessibility service.
 - **Shortcuts and typing**: the phone lists every Omarchy binding and runs it
   on this computer, and can also send in-app chords such as Ctrl+W or Ctrl+Tab
   to the focused window with `wtype`.
@@ -49,7 +52,7 @@ computer restarts.
   the service refuses to start otherwise)
 - `python3` with `python-gobject` (already present on Omarchy)
 - `openssl`, `qrencode`, `wl-clipboard`, PipeWire (`wpctl`)
-- Optional: `scrcpy` + `adb` for **Mirror**
+- `ffmpeg` for **Mirror** (decodes the phone's H.264 stream into the window)
 - Optional: `nautilus-python` for **Send to phone**
 - The Android app on a phone running Android 16 (API 36)
 - Both devices on the same network
@@ -136,7 +139,8 @@ third-party plugin, including this one.
 | `NotifyOverlay.qml` | Message cards and the inline reply box |
 | `omarchy-remote` | HTTPS service, MPRIS/PipeWire bridge, uploads, outbox |
 | `omarchy-remote-pointer` | `/dev/uinput` buttons and Hyprland cursor warping |
-| `omarchy-mirror` | scrcpy wrapper (USB handshake, then wireless) |
+| `omarchy-mirror` | Opens, closes or inspects the mirror window |
+| `omarchy-mirror-view` | Mirror window: decodes the phone stream, sends input back |
 | `nautilus/send-to-phone.py` | Nautilus context-menu item that fills the outbox |
 
 Runtime state lives in `$XDG_RUNTIME_DIR/omarchy-remote/` (`state.json`,

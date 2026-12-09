@@ -1,0 +1,397 @@
+#!/usr/bin/python3
+"""omarchy-mirror-view — show the phone's screen and drive it.
+
+Spawned by the remote service when the bar's mirror button is pressed. It reads
+the H.264 stream the phone sends over the paired TLS connection, decodes it with
+ffmpeg and draws it in a GTK4 window. Mouse and keyboard events are posted back
+to the service and injected on the phone by its accessibility service.
+
+No adb, no scrcpy, no USB: the phone captures itself.
+"""
+
+import argparse
+import http.client
+import json
+import os
+import queue
+import ssl
+import subprocess
+import sys
+import threading
+import time
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+
+APP = "omarchy-mirror-view"
+RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-remote")
+STATE_FILE = os.path.join(RUNTIME, "state.json")
+TOKEN_FILE = os.path.join(RUNTIME, "token")
+TITLE = "Phone Mirror"
+
+# Decode width. The phone's own resolution is far larger than the window and a
+# raw frame is three bytes per pixel: this keeps a frame near 3 MB while still
+# being sharp at the default window size.
+DECODE_WIDTH = 720
+
+
+def local_connection(timeout=15):
+    with open(STATE_FILE, encoding="utf-8") as handle:
+        state = json.load(handle)
+    with open(TOKEN_FILE, encoding="utf-8") as handle:
+        token = handle.read().strip()
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    return http.client.HTTPSConnection(
+        "127.0.0.1", int(state.get("port") or 8765),
+        context=context, timeout=timeout), token
+
+
+def stream_info():
+    """Frame size of the live capture, as the phone reported it.
+
+    The video stream is raw H.264, which does not carry a usable size for a
+    raw-pixel decoder, so the size comes from the service's state instead.
+    """
+    try:
+        connection, token = local_connection(timeout=5)
+        connection.request("GET", "/api/state", headers={"X-Token": token})
+        response = connection.getresponse()
+        body = json.loads(response.read() or b"{}")
+        connection.close()
+        info = (body.get("mirror") or {}).get("info") or {}
+        width = int(info.get("w") or 0)
+        height = int(info.get("h") or 0)
+        return (width, height) if width > 0 and height > 0 else (0, 0)
+    except (OSError, ValueError, http.client.HTTPException):
+        return (0, 0)
+
+
+class InputSender:
+    """Posts input events to the service, in order, without blocking the UI."""
+
+    def __init__(self):
+        self.queue = queue.Queue()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def send(self, event):
+        self.queue.put(event)
+
+    def _run(self):
+        connection = None
+        while True:
+            event = self.queue.get()
+            if event is None:
+                return
+            for _ in range(2):
+                try:
+                    if connection is None:
+                        connection, token = local_connection()
+                    body = json.dumps(event, separators=(",", ":"))
+                    connection.request(
+                        "POST", "/api/mirror/input", body=body,
+                        headers={"X-Token": token,
+                                 "Content-Type": "application/json"})
+                    connection.getresponse().read()
+                    break
+                except (OSError, http.client.HTTPException, ValueError):
+                    connection = None
+
+
+class Stream:
+    """One phone stream: header, ffmpeg, decoded frames."""
+
+    def __init__(self):
+        self.frames = queue.Queue(maxsize=2)
+        self.size = (0, 0)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                self._one_session()
+            except (OSError, http.client.HTTPException, ValueError):
+                pass
+            if not self.stop.is_set():
+                time.sleep(0.6)
+
+    def _one_session(self):
+        # Wait for the phone to start: the window may be opened moments before
+        # the capture begins, and there is nothing to decode until it does.
+        width = height = 0
+        for _ in range(60):
+            if self.stop.is_set():
+                return
+            width, height = stream_info()
+            if width > 0 and height > 0:
+                break
+            time.sleep(0.25)
+        if width <= 0 or height <= 0:
+            return
+
+        connection, token = local_connection(timeout=None)
+        connection.request("GET", "/api/mirror/video", headers={"X-Token": token})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+
+        out_w = DECODE_WIDTH
+        out_h = int(height * out_w / width) // 2 * 2
+        with self.lock:
+            self.size = (out_w, out_h)
+
+        process = subprocess.Popen(
+            ["ffmpeg", "-hide_banner", "-loglevel", "error",
+             # Start decoding on the first keyframe instead of waiting for a
+             # probe buffer to fill: the phone already sent SPS/PPS.
+             "-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
+             "-probesize", "32", "-analyzeduration", "0",
+             "-f", "h264", "-i", "pipe:0", "-an",
+             "-vf", f"scale={out_w}:trunc(ih*{out_w}/iw/2)*2:flags=fast_bilinear",
+             # RGBA, not RGB: a plain 24-bit texture is not a renderable
+             # format on every GPU, and the window then stays blank.
+             "-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, bufsize=0)
+
+        reader = threading.Thread(
+            target=self._read_frames, args=(process, out_w, out_h), daemon=True)
+        reader.start()
+
+        try:
+            while not self.stop.is_set():
+                chunk = response.read(65536)
+                if not chunk:
+                    break
+                process.stdin.write(chunk)
+                process.stdin.flush()
+        finally:
+            for stream in (process.stdin,):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            reader.join(timeout=2)
+            connection.close()
+
+    def _read_frames(self, process, out_w, out_h):
+        frame_bytes = out_w * out_h * 4
+        view = memoryview(bytearray(frame_bytes))
+        stdout = process.stdout
+        while not self.stop.is_set():
+            # A pipe read returns whatever is available, not the requested
+            # length, so a frame has to be assembled across several reads.
+            filled = 0
+            while filled < frame_bytes:
+                count = stdout.readinto(view[filled:])
+                if not count:
+                    return
+                filled += count
+            data = bytes(view)
+            # Keep only the newest frame: a stalled UI must not build a backlog
+            # that makes the mirror lag further and further behind.
+            try:
+                self.frames.put_nowait(data)
+            except queue.Full:
+                try:
+                    self.frames.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.frames.put_nowait(data)
+                except queue.Full:
+                    pass
+
+
+class MirrorWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, view_only=False):
+        super().__init__(application=app, title=TITLE)
+        self.set_default_size(420, 900)
+        self.view_only = view_only
+        self.stream = Stream()
+        self.sender = InputSender()
+        self.pressed = False
+        self.press_at = (0.0, 0.0)
+        self.last_at = (0.0, 0.0)
+
+        # Gtk.Picture, not a DrawingArea: on this GTK the draw func receives a
+        # cairo context rather than a GtkSnapshot, so append_texture is not
+        # available. A Picture keeps the texture at aspect ratio and scales it
+        # through the renderer.
+        self.picture = Gtk.Picture()
+        self.picture.set_can_shrink(True)
+        self.picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+        self.picture.set_hexpand(True)
+        self.picture.set_vexpand(True)
+        self.set_child(self.picture)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_motion)
+        self.picture.add_controller(motion)
+
+        click = Gtk.GestureClick()
+        click.set_button(0)
+        click.connect("pressed", self._on_pressed)
+        click.connect("released", self._on_released)
+        self.picture.add_controller(click)
+
+        scroll = Gtk.EventControllerScroll()
+        scroll.set_flags(Gtk.EventControllerScrollFlags.VERTICAL)
+        scroll.connect("scroll", self._on_scroll)
+        self.picture.add_controller(scroll)
+
+        key = Gtk.EventControllerKey()
+        key.connect("key-pressed", self._on_key)
+        self.add_controller(key)
+
+        self.stream.start()
+        GLib.timeout_add(15, self._tick)
+
+    # -- geometry ---------------------------------------------------------
+
+    def _draw_rect(self):
+        """Where the video is actually painted inside the widget."""
+        out_w, out_h = self.stream.size
+        if out_w <= 0 or out_h <= 0:
+            return None
+        width = self.picture.get_width()
+        height = self.picture.get_height()
+        if width <= 0 or height <= 0:
+            return None
+        scale = min(width / out_w, height / out_h)
+        draw_w, draw_h = out_w * scale, out_h * scale
+        return (width - draw_w) / 2, (height - draw_h) / 2, draw_w, draw_h
+
+    def _normalize(self, x, y):
+        rect = self._draw_rect()
+        if rect is None:
+            return None
+        ox, oy, draw_w, draw_h = rect
+        nx = (x - ox) / draw_w
+        ny = (y - oy) / draw_h
+        return min(max(nx, 0.0), 1.0), min(max(ny, 0.0), 1.0)
+
+    # -- frames -----------------------------------------------------------
+
+    def _tick(self):
+        out_w, out_h = self.stream.size
+        if out_w > 0 and out_h > 0:
+            newest = None
+            while True:
+                try:
+                    newest = self.stream.frames.get_nowait()
+                except queue.Empty:
+                    break
+            if newest is not None:
+                texture = Gdk.MemoryTexture.new(
+                    out_w, out_h, Gdk.MemoryFormat.R8G8B8A8_PREMULTIPLIED,
+                    GLib.Bytes.new(newest), out_w * 4)
+                self.picture.set_paintable(texture)
+        return True
+
+    # -- input ------------------------------------------------------------
+
+    def _on_motion(self, _controller, x, y):
+        self.last_at = (x, y)
+
+    def _on_pressed(self, _gesture, _n, x, y):
+        if self.view_only:
+            return
+        self.pressed = True
+        self.press_at = (x, y)
+        self.last_at = (x, y)
+
+    def _on_released(self, _gesture, _n, x, y):
+        if self.view_only or not self.pressed:
+            return
+        self.pressed = False
+        start = self._normalize(*self.press_at)
+        end = self._normalize(x, y)
+        if start is None or end is None:
+            return
+        distance = abs(x - self.press_at[0]) + abs(y - self.press_at[1])
+        if distance < 12:
+            self.sender.send({"t": "tap",
+                              "x": round(start[0], 4), "y": round(start[1], 4)})
+        else:
+            self.sender.send({"t": "drag",
+                              "x0": round(start[0], 4), "y0": round(start[1], 4),
+                              "x1": round(end[0], 4), "y1": round(end[1], 4),
+                              "ms": 160})
+
+    def _on_scroll(self, _controller, _dx, dy):
+        if self.view_only:
+            return
+        point = self._normalize(*self.last_at)
+        if point is None:
+            return
+        self.sender.send({"t": "scroll", "x": round(point[0], 4),
+                          "y": round(point[1], 4), "dy": round(dy * 0.5, 4)})
+        return True
+
+    def _on_key(self, _controller, keyval, _keycode, state):
+        if self.view_only:
+            return False
+        name = Gdk.keyval_name(keyval) or ""
+        special = {"Return": "enter", "KP_Enter": "enter",
+                   "BackSpace": "delete", "Escape": "back"}
+        if name in special:
+            self.sender.send({"t": "key", "v": special[name]})
+            return True
+        text = Gdk.keyval_to_unicode(keyval)
+        if text:
+            char = chr(text)
+            if char.isprintable():
+                self.sender.send({"t": "text", "v": char})
+                return True
+        return False
+
+
+class MirrorApp(Gtk.Application):
+    def __init__(self, view_only, parent_pid):
+        super().__init__(application_id="org.omarchyremote.MirrorView")
+        self.view_only = view_only
+        self.parent_pid = parent_pid
+
+    def do_activate(self):
+        window = MirrorWindow(self, view_only=self.view_only)
+        window.present()
+        if self.parent_pid:
+            GLib.timeout_add_seconds(1, self._watch_parent)
+
+    def _watch_parent(self):
+        try:
+            os.kill(self.parent_pid, 0)
+        except OSError:
+            self.quit()
+            return False
+        return True
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--view", action="store_true")
+    parser.add_argument("--parent-pid", type=int, default=0)
+    args = parser.parse_args()
+
+    if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
+        print(f"{APP}: the remote service is not running", file=sys.stderr)
+        return 1
+    return MirrorApp(args.view, args.parent_pid).run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,144 +1,98 @@
-#!/usr/bin/env bash
-# omarchy-mirror — mirror the phone to this desktop and drive it with the
-# computer's keyboard and mouse.
-#
-# Uses scrcpy. Prefers a USB cable for the handshake, then switches adb to
-# wireless so later runs work without the cable. Keyboard and mouse are sent
-# as virtual HID devices, which needs no extra Android permission.
-#
-# Usage:
-#   omarchy-mirror            mirror + control
-#   omarchy-mirror --view     mirror only, no input
-#   omarchy-mirror --stop     close an existing mirror
-#   omarchy-mirror --wifi     forget the saved address and start over
+#!/usr/bin/python3
+"""omarchy-mirror — open, close, or inspect the phone mirror window.
 
-set -uo pipefail
+The mirror is no longer scrcpy: the phone captures its own screen and streams it
+over the same paired TLS connection the rest of the app uses, and this computer
+shows it in its own window and sends taps and keystrokes back. Nothing here
+needs adb, a cable, or a second daemon.
 
-APP="omarchy-mirror"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy-remote"
-ADDR_FILE="$STATE_DIR/mirror-address"
-LOG="${XDG_RUNTIME_DIR:-/tmp}/omarchy-mirror.log"
-PORT=5555
-TITLE="Phone Mirror"
+Usage:
+  omarchy-mirror            toggle: open the mirror, or close it when open
+  omarchy-mirror --view     open it without sending keyboard and mouse
+  omarchy-mirror --stop     close an open mirror
+"""
 
-notify() {
-    command -v notify-send >/dev/null 2>&1 && notify-send -a "$APP" "$1" "$2"
-}
+import argparse
+import http.client
+import json
+import os
+import ssl
+import sys
 
-die() {
-    notify "$APP" "$*"
-    printf '%s: %s\n' "$APP" "$*" >&2
-    exit 1
-}
+APP = "omarchy-mirror"
+RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-remote")
+STATE_FILE = os.path.join(RUNTIME, "state.json")
+TOKEN_FILE = os.path.join(RUNTIME, "token")
 
-command -v scrcpy >/dev/null 2>&1 || die "scrcpy is not installed."
-command -v adb >/dev/null 2>&1 || die "adb is not installed."
 
-stop_existing() {
-    # Only stop our mirror window; a plain `pkill -x scrcpy` killed unrelated
-    # scrcpy sessions the user may have started themselves.
-    pkill -f -- '--window-title Phone Mirror' 2>/dev/null
-    sleep 0.4
-}
+def notify(title, body):
+    import shutil
+    import subprocess
+    if shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", APP, title, body], check=False)
 
-case "${1:-}" in
-    --stop) stop_existing; echo "$APP: stopped"; exit 0 ;;
-    --wifi) rm -f "$ADDR_FILE" ;;
-esac
 
-VIEW_ONLY=0
-[[ "${1:-}" == "--view" ]] && VIEW_ONLY=1
+def local_request(method, path, payload=None):
+    with open(STATE_FILE, encoding="utf-8") as handle:
+        state = json.load(handle)
+    with open(TOKEN_FILE, encoding="utf-8") as handle:
+        token = handle.read().strip()
+    context = ssl.create_default_context()
+    # Localhost, with the certificate this machine generated moments ago; the
+    # browser-style trust check cannot apply to a fresh self-signed cert.
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection(
+        "127.0.0.1", int(state.get("port") or 8765), context=context, timeout=15)
+    headers = {"X-Token": token}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload)
+        headers["Content-Type"] = "application/json"
+    connection.request(method, path, body=body, headers=headers)
+    response = connection.getresponse()
+    data = response.read()
+    connection.close()
+    try:
+        return json.loads(data or b"{}")
+    except ValueError:
+        return {}
 
-# Already mirroring? Just stop, so the bar icon behaves as a toggle.
-if pgrep -f -- '--window-title Phone Mirror' >/dev/null 2>&1; then
-    if (( VIEW_ONLY == 0 )) && [[ -z "${KEEP_RUNNING:-}" ]]; then
-        stop_existing
-        echo "$APP: stopped"
-        exit 0
-    fi
-fi
 
-mkdir -p "$STATE_DIR"
+def main():
+    parser = argparse.ArgumentParser(add_help=True)
+    parser.add_argument("--view", action="store_true", help="view only, no input")
+    parser.add_argument("--stop", action="store_true", help="close the mirror")
+    parser.add_argument("--wifi", action="store_true", help="accepted for compatibility")
+    args = parser.parse_args()
 
-usb_device() {
-    adb devices | awk 'NR>1 && $2=="device" && $1 !~ /:/ { print $1; exit }'
-}
+    if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
+        notify(APP, "The remote service is not running.")
+        return 1
 
-wireless_ready() {
-    adb devices | awk 'NR>1 && $2=="device" && $1 ~ /:/ { print $1; exit }'
-}
+    try:
+        if args.stop:
+            local_request("POST", "/api/mirror", {"action": "stop"})
+            return 0
 
-device_ip() {
-    adb -s "$1" shell ip route 2>/dev/null |
-        awk '{ for (i = 1; i < NF; i++) if ($i == "src") { print $(i + 1); exit } }'
-}
+        state = local_request("GET", "/api/state")
+        requested = bool((state.get("mirror") or {}).get("requested"))
 
-serial="$(usb_device)"
+        if requested and not args.view:
+            local_request("POST", "/api/mirror", {"action": "stop"})
+            return 0
 
-if [[ -n $serial ]]; then
-    ip="$(device_ip "$serial")"
-    if [[ -n $ip ]]; then
-        # Leave the cable behind: switch adb to TCP and remember the address.
-        adb -s "$serial" tcpip "$PORT" >/dev/null 2>&1
-        sleep 2
-        if adb connect "$ip:$PORT" >/dev/null 2>&1; then
-            printf '%s\n' "$ip" >"$ADDR_FILE"
-        fi
-    fi
-fi
+        result = local_request(
+            "POST", "/api/mirror",
+            {"action": "start", "viewOnly": bool(args.view)})
+        if not result.get("ok"):
+            notify(APP, "Could not open the mirror window.")
+            return 1
+        return 0
+    except (OSError, ValueError) as error:
+        notify(APP, f"Mirror failed: {error}")
+        return 1
 
-# Prefer wireless once it is reachable; fall back to the cable.
-target="$(wireless_ready)"
-if [[ -z $target ]]; then
-    if [[ -f $ADDR_FILE ]]; then
-        saved="$(<"$ADDR_FILE")"
-        adb connect "$saved:$PORT" >/dev/null 2>&1
-        target="$(wireless_ready)"
-    fi
-fi
-[[ -n $target ]] || target="$(usb_device)"
-[[ -n $target ]] || die "No phone found. Connect the cable or enable wireless debugging."
 
-args=(
-    --serial "$target"
-    --window-title "$TITLE"
-    --window-x 60 --window-y 60
-    --max-size 1440
-    --video-bit-rate 16M
-    --max-fps 60
-    --stay-awake
-    --no-power-on
-    --video-codec=h264
-)
-
-if (( VIEW_ONLY == 1 )); then
-    args+=(--no-audio --keyboard=disabled --mouse=disabled)
-else
-    # Virtual HID input: works without "USB debugging (Security settings)".
-    args+=(--keyboard=uhid --mouse=uhid)
-fi
-
-printf '%s: mirroring %s\n' "$APP" "$target"
-notify "$APP" "Mirroring $target — close the window to stop."
-
-# Run scrcpy outside this process tree: the bar widget's Process ends as soon as
-# this script does, and a plain background child would be killed with it.
-if command -v systemd-run >/dev/null 2>&1; then
-    {
-        echo "[$(date +%H:%M:%S)] systemd-run starting scrcpy for $target"
-    } >>"$LOG"
-    systemd-run --user --collect --quiet \
-        --unit="omarchy-mirror-$$" \
-        --description="Phone mirror (scrcpy)" \
-        scrcpy "${args[@]}" >>"$LOG" 2>&1
-    status=$?
-    echo "[$(date +%H:%M:%S)] systemd-run exit=$status" >>"$LOG"
-    if (( status != 0 )); then
-        setsid scrcpy "${args[@]}" >>"$LOG" 2>&1 &
-    fi
-else
-    setsid scrcpy "${args[@]}" >>"$LOG" 2>&1 &
-fi
-
-sleep 1
-exit 0
+if __name__ == "__main__":
+    sys.exit(main())

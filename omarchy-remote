@@ -23,6 +23,7 @@ Usage:
 import argparse
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -1071,6 +1072,152 @@ def touch_client():
     Config.last_client = time.time()
 
 
+# --------------------------------------------------------------------------
+# mirror
+# --------------------------------------------------------------------------
+
+MIRROR_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          "omarchy-mirror")
+MIRROR_VIEW_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                               "omarchy-mirror-view")
+MIRROR_STOP = object()
+
+
+class MirrorSession:
+    """One phone screen stream and the events that go back to it.
+
+    The phone POSTs H.264 to /api/mirror/video and keeps a GET open on
+    /api/mirror/input; the local viewer does the opposite. Everything travels
+    over the already-paired TLS connection, so there is no adb, no scrcpy and
+    no second port to open.
+    """
+
+    # A slow viewer must not make the mirror minutes late: drop the oldest
+    # queued chunks instead of growing without bound.
+    MAX_QUEUED = 240
+
+    def __init__(self):
+        self.video = queue.Queue(maxsize=self.MAX_QUEUED)
+        self.input = queue.Queue()
+        self.requested = False
+        self.streaming = False
+        self.viewer = None
+        self.view_only = False
+        self.info = {}
+        self.lock = threading.Lock()
+
+    def reset_queues(self):
+        while True:
+            try:
+                self.video.get_nowait()
+            except queue.Empty:
+                break
+        while True:
+            try:
+                self.input.get_nowait()
+            except queue.Empty:
+                break
+
+    def start(self, view_only=False):
+        with self.lock:
+            if self.requested and self.viewer and self.viewer.poll() is None:
+                return True
+            self.view_only = view_only
+            self.reset_queues()
+            self.requested = True
+            self.streaming = False
+            self.info = {}
+            command = [sys.executable, MIRROR_VIEW_BIN,
+                       "--parent-pid", str(os.getpid())]
+            if view_only:
+                command.append("--view")
+            try:
+                self.viewer = subprocess.Popen(
+                    command,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    close_fds=True,
+                )
+            except OSError as error:
+                print(f"omarchy-remote: mirror viewer failed: {error}", flush=True)
+                self.requested = False
+                return False
+            return True
+
+    def stop(self, quiet=False):
+        with self.lock:
+            self.requested = False
+            self.streaming = False
+            viewer, self.viewer = self.viewer, None
+            # Wake any request thread parked on a queue.
+            for q in (self.video, self.input):
+                try:
+                    q.put_nowait(MIRROR_STOP)
+                except queue.Full:
+                    pass
+        if viewer is not None and viewer.poll() is None:
+            try:
+                viewer.terminate()
+            except OSError:
+                pass
+        if not quiet:
+            touch_client()
+
+    def push_video(self, data):
+        if not data:
+            return
+        try:
+            self.video.put_nowait(data)
+        except queue.Full:
+            try:
+                self.video.get_nowait()
+                self.video.put_nowait(data)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def push_input(self, payload):
+        if not self.requested:
+            return
+        self.input.put(json.dumps(payload, separators=(",", ":")) + "\n")
+
+    def state(self):
+        return {"requested": self.requested,
+                "streaming": self.streaming,
+                "viewOnly": self.view_only,
+                "info": self.info,
+                "control": MirrorControl.available()}
+
+
+class MirrorControl:
+    """Whether the phone reports its accessibility service is on."""
+
+    flag = False
+
+    @classmethod
+    def set(cls, value):
+        cls.flag = bool(value)
+
+    @classmethod
+    def available(cls):
+        return cls.flag
+
+
+MIRROR = MirrorSession()
+
+
+def mirror_reaper():
+    """End the session when the viewer window closes on its own."""
+    while True:
+        time.sleep(1.0)
+        viewer = MIRROR.viewer
+        if MIRROR.requested and (viewer is None or viewer.poll() is not None):
+            MIRROR.stop()
+            # The phone turns its capture off on the next poll, because
+            # /api/state no longer asks for it.
+
+
 def presence_writer():
     path = os.path.join(RUNTIME, "presence.json")
     while True:
@@ -1264,6 +1411,10 @@ class Handler(BaseHTTPRequestHandler):
                      "pair": {"fingerprint": Config.fingerprint},
                      "notificationsMuted": notifications_muted(),
                      "disconnected": os.path.exists(DISCONNECT_FILE),
+                     "mirror": MIRROR.state(),
+                     # The phone reports whether its accessibility service is
+                     # on, so the mirror window can say why input does nothing.
+                     "mirrorControl": MirrorControl.available(),
                      "notifications": [] if notifications_muted() else read_notifications()}
             return self._send(200, state)
         if path == "/api/art":
@@ -1303,9 +1454,141 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send_outbox_file(item_id)
             return self._send(200, {"items": outbox_items()})
 
+        if path == "/api/mirror/video":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._mirror_video_out()
+
+        if path == "/api/mirror/input":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._mirror_input_out()
+
         # Unknown path, never authenticated: do not keep the connection open.
         self.close_connection = True
         return self._send(404, {"error": "not found"})
+
+    # -- mirror ------------------------------------------------------------
+
+    def _begin_chunked(self, ctype):
+        self.connection.settimeout(None)
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.flush()
+
+    def _write_chunk(self, data):
+        self.wfile.write(b"%x\r\n" % len(data) + data + b"\r\n")
+        self.wfile.flush()
+
+    def _end_chunked(self):
+        self.wfile.write(b"0\r\n\r\n")
+        self.wfile.flush()
+
+    def _read_chunked(self):
+        """Yield the body of a chunked upload, one chunk at a time."""
+        while True:
+            line = self.rfile.readline(1024)
+            if not line:
+                return
+            try:
+                size = int(line.split(b";")[0].strip() or b"0", 16)
+            except ValueError:
+                return
+            if size == 0:
+                # Trailer section: consume it, then the body is over.
+                while True:
+                    trailer = self.rfile.readline(1024)
+                    if trailer in (b"\r\n", b"\n", b""):
+                        return
+            data = self.rfile.read(size)
+            if not data or len(data) != size:
+                return
+            self.rfile.read(2)
+            yield data
+
+    def _mirror_video_in(self):
+        """Receives the phone's H.264 and hands it to the local viewer."""
+        self.connection.settimeout(None)
+        MIRROR.streaming = True
+        got_header = False
+        try:
+            for chunk in self._read_chunked():
+                if not got_header:
+                    # The first chunk always starts with the stream header.
+                    newline = chunk.find(b"\n")
+                    if newline >= 0:
+                        try:
+                            MIRROR.info = json.loads(chunk[:newline] or b"{}")
+                        except ValueError:
+                            MIRROR.info = {}
+                        got_header = True
+                        chunk = chunk[newline + 1:]
+                    else:
+                        continue
+                if chunk:
+                    MIRROR.push_video(chunk)
+        except (OSError, ValueError):
+            pass
+        finally:
+            MIRROR.streaming = False
+            try:
+                MIRROR.video.put_nowait(MIRROR_STOP)
+            except queue.Full:
+                pass
+        return self._send(200, {"ok": True})
+
+    def _mirror_video_out(self):
+        """Serves the phone's stream to the mirror window on this computer."""
+        if not MIRROR.requested:
+            return self._send(409, {"error": "no mirror session"})
+        self._begin_chunked("video/h264")
+        try:
+            while True:
+                try:
+                    item = MIRROR.video.get(timeout=1.0)
+                except queue.Empty:
+                    if not MIRROR.requested:
+                        break
+                    continue
+                if item is MIRROR_STOP:
+                    break
+                self._write_chunk(item)
+        except (OSError, BrokenPipeError):
+            pass
+        finally:
+            try:
+                self._end_chunked()
+            except OSError:
+                pass
+        return None
+
+    def _mirror_input_out(self):
+        """Streams input events to the phone as newline-delimited JSON."""
+        self._begin_chunked("application/x-ndjson")
+        try:
+            while True:
+                try:
+                    line = MIRROR.input.get(timeout=5.0)
+                except queue.Empty:
+                    if not MIRROR.requested:
+                        break
+                    # Blank lines keep the socket warm and cost nothing.
+                    self._write_chunk(b"\n")
+                    continue
+                if line is MIRROR_STOP:
+                    break
+                self._write_chunk(line.encode("utf-8"))
+        except (OSError, BrokenPipeError):
+            pass
+        finally:
+            try:
+                self._end_chunked()
+            except OSError:
+                pass
+        return None
 
     def _send_outbox_file(self, item_id):
         path = outbox_path(item_id)
@@ -1390,6 +1673,23 @@ class Handler(BaseHTTPRequestHandler):
         # File uploads arrive as raw bytes so no multipart parser is needed.
         if path == "/api/upload":
             return self._upload(query)
+
+        # The phone streams its screen here; the body is one JSON header line
+        # followed by Annex-B H.264, with no length up front.
+        if path == "/api/mirror/video":
+            return self._mirror_video_in()
+
+        # The viewer queues one input event; the phone picks them up from the
+        # long-lived GET on the same path.
+        if path == "/api/mirror/input":
+            try:
+                body = self._json_body()
+            except (ValueError, OverflowError):
+                return self._send(400, {"error": "bad request"})
+            if not MIRROR.requested:
+                return self._send(409, {"error": "no mirror session"})
+            MIRROR.push_input(body)
+            return self._send(200, {"ok": True})
 
         try:
             body = self._json_body()
@@ -1496,6 +1796,20 @@ class Handler(BaseHTTPRequestHandler):
             selected = next((p for p in all_players() if p["id"] == player_id), None)
             SELECTED["app"] = selected["app"] if selected else None
             return self._send(200, media_state())
+
+        if path == "/api/mirror":
+            action = str(body.get("action") or "")
+            if action == "start":
+                ok = MIRROR.start(view_only=bool(body.get("viewOnly")))
+                return self._send(200 if ok else 500, {"ok": ok, "mirror": MIRROR.state()})
+            if action == "stop":
+                MIRROR.stop()
+                return self._send(200, {"ok": True, "mirror": MIRROR.state()})
+            if action == "control":
+                # The phone reports whether its accessibility service is on.
+                MirrorControl.set(body.get("available"))
+                return self._send(200, {"ok": True})
+            return self._send(400, {"error": "unknown action"})
 
         if path == "/api/disconnect":
             # The phone says goodbye: stop serving so the bar shows "stopped".
@@ -1802,6 +2116,7 @@ def serve(bind, port):
             pass
     Config.started = int(time.time())
     threading.Thread(target=presence_writer, daemon=True).start()
+    threading.Thread(target=mirror_reaper, daemon=True).start()
 
     try:
         httpd.serve_forever()
@@ -1810,7 +2125,8 @@ def serve(bind, port):
     finally:
         httpd.server_close()
         # Covers stop, the phone's Disconnect, and a crash: the uinput daemon
-        # must never outlive the service that owns it.
+        # and the mirror window must never outlive the service that owns them.
+        MIRROR.stop(quiet=True)
         release_pointer()
         for path in (PID_FILE, STATE_FILE, os.path.join(RUNTIME, "presence.json"),
                      os.path.join(RUNTIME, "token")):
