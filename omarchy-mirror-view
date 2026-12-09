@@ -437,6 +437,15 @@ class MirrorWindow(Gtk.ApplicationWindow):
         key.connect("key-pressed", self._on_key)
         self.add_controller(key)
 
+        # No title bar and no buttons, so moving has to be a gesture on the
+        # frame itself. A press on the screen still taps the phone; only a drag
+        # that starts on the plastic moves the window.
+        drag = Gtk.GestureDrag()
+        drag.set_button(Gdk.BUTTON_PRIMARY)
+        drag.connect("drag-begin", self._on_window_drag_begin)
+        drag.connect("drag-update", self._on_window_drag_update)
+        body.add_controller(drag)
+
         self.stream.start()
         GLib.timeout_add(15, self._tick)
         self._size_to_device()
@@ -577,6 +586,27 @@ class MirrorWindow(Gtk.ApplicationWindow):
             self._size_to_device()
         return True
 
+    # -- moving the window -------------------------------------------------
+
+    def _on_window_drag_begin(self, _gesture, x, y):
+        # Let the compositor move the window: with a client-side frame and no
+        # title bar, an interactive move is the only way to drag it, and the
+        # compositor is the only side that knows where the pointer goes.
+        surface = self.get_surface()
+        seat = self.get_display().get_default_seat()
+        device = seat.get_pointer() if seat is not None else None
+        if surface is None or device is None:
+            return
+        try:
+            # A timestamp of 0 asks for "now", which is what a user drag is.
+            surface.begin_move(device, Gdk.BUTTON_PRIMARY, x, y, 0)
+        except (TypeError, GLib.Error) as error:
+            log(f"begin_move failed: {error}")
+
+    def _on_window_drag_update(self, _gesture, offset_x, offset_y):
+        # Hyprland does the actual moving; nothing to do per frame.
+        pass
+
     # -- input ------------------------------------------------------------
 
     def _on_motion(self, _controller, x, y):
@@ -623,6 +653,9 @@ class MirrorWindow(Gtk.ApplicationWindow):
         name = Gdk.keyval_name(keyval) or ""
         control = bool(state & Gdk.ModifierType.CONTROL_MASK)
         if control and name.lower() in ("w", "q"):
+            self.close()
+            return True
+        if name == "F4" and bool(state & Gdk.ModifierType.ALT_MASK):
             self.close()
             return True
         special = {"Return": "enter", "KP_Enter": "enter",
