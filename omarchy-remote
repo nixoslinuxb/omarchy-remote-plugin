@@ -53,6 +53,11 @@ ART_MAX_BYTES = 2 * 1024 * 1024
 # messages of up to 500 characters each.
 JSON_MAX_BYTES = 256 * 1024
 LOG_MAX_BYTES = 2 * 1024 * 1024
+# The phone streams H.264 as chunked HTTP with a sender-declared size per
+# chunk. Cap one chunk, and end the upload when the phone goes quiet, so an
+# interrupted or malformed stream cannot allocate or hold a worker forever.
+MIRROR_MAX_CHUNK = 2 * 1024 * 1024
+MIRROR_IDLE_TIMEOUT = 15
 
 
 # --------------------------------------------------------------------------
@@ -1369,7 +1374,10 @@ class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         try:
             super().handle_one_request()
-        except (ConnectionResetError, BrokenPipeError, ssl.SSLError):
+        except (ConnectionError, ssl.SSLError, TimeoutError, OSError):
+            # A timed-out or half-closed socket must end the request quietly;
+            # http.server would otherwise try to read a request line from the
+            # dead object and print a traceback.
             self.close_connection = True
 
     def log_message(self, fmt, *args):
@@ -1519,8 +1527,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
-    def _read_chunked(self):
-        """Yield the body of a chunked upload, one chunk at a time."""
+    def _read_chunked(self, max_chunk=MIRROR_MAX_CHUNK):
+        """Yield the body of a chunked upload, one chunk at a time.
+
+        The size comes from the sender, so anything above `max_chunk` (or a
+        malformed/negative length) ends the body instead of being allocated.
+        """
         while True:
             line = self.rfile.readline(1024)
             if not line:
@@ -1528,6 +1540,8 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 size = int(line.split(b";")[0].strip() or b"0", 16)
             except ValueError:
+                return
+            if size < 0 or size > max_chunk:
                 return
             if size == 0:
                 # Trailer section: consume it, then the body is over.
@@ -1543,7 +1557,16 @@ class Handler(BaseHTTPRequestHandler):
 
     def _mirror_video_in(self):
         """Receives the phone's H.264 and hands it to the local viewer."""
-        self.connection.settimeout(None)
+        # Only a running mirror session may upload video; otherwise a paired
+        # device could occupy a worker streaming into a queue nobody reads.
+        if not MIRROR.requested:
+            return self._send(409, {"error": "no mirror session"})
+        # An idle deadline, not an infinite wait: a dropped phone must not pin
+        # this worker until the TCP stack gives up.
+        self.connection.settimeout(MIRROR_IDLE_TIMEOUT)
+        # The body is an open-ended stream; there is no safe keep-alive after
+        # it ends or times out, so always close once it is done.
+        self.close_connection = True
         generation = MIRROR.generation
         MIRROR.streaming = True
         got_header = False
