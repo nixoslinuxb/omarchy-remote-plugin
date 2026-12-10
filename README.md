@@ -13,6 +13,17 @@ computer restarts.
 - Tested on Omarchy 4.x / Quickshell on Wayland
 - Everything is open source (MIT); no telemetry, no external servers
 
+<p align="center">
+  <img src="screenshots/mirror.png" width="22%" alt="Mirror window: the phone's screen inside a phone frame" />
+  <img src="screenshots/1.jpg" width="18%" alt="Trackpad page" />
+  <img src="screenshots/2.jpg" width="18%" alt="Omarchy keybindings" />
+  <img src="screenshots/3.jpg" width="18%" alt="Browser chords" />
+  <img src="screenshots/4.jpg" width="18%" alt="Terminal page" />
+</p>
+
+Mirror window on the computer, and the phone app: trackpad, the Omarchy
+keybindings, browser chords and the terminal page.
+
 ## Features
 
 - **Media**: play/pause, next/previous, seek, volume, mute, album art, and a
