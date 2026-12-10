@@ -14,17 +14,19 @@ computer restarts.
 - Everything is open source (MIT); no telemetry, no external servers
 
 <p align="center">
-  <img src="screenshots/mirror-demo.gif" width="30%" alt="Mirror window mirroring the phone live" />
-  <img src="screenshots/1.jpg" width="17%" alt="Trackpad page" />
-  <img src="screenshots/2.jpg" width="17%" alt="Omarchy keybindings" />
-  <img src="screenshots/3.jpg" width="17%" alt="Browser chords" />
-  <img src="screenshots/4.jpg" width="17%" alt="Terminal page" />
+  <img src="screenshots/mirror-demo.gif" width="28%" alt="Mirror window mirroring the phone live" />
+  <img src="screenshots/trackpad.jpg" width="16%" alt="Trackpad page" />
+  <img src="screenshots/trackpad-keyboard.jpg" width="16%" alt="Trackpad with the phone keyboard open" />
+  <img src="screenshots/shortcuts.jpg" width="16%" alt="Every Omarchy keybinding, searchable" />
+  <img src="screenshots/browser-chords.jpg" width="16%" alt="Browser chords" />
+  <img src="screenshots/terminal.jpg" width="16%" alt="Terminal page" />
 </p>
 
 The mirror window live on the computer (scrolling the phone's Settings, then
-opening its notification shade), and the phone app: trackpad, the Omarchy
-keybindings, browser chords and the terminal page. The mirror streams the screen
-over the paired connection — no adb, no scrcpy.
+opening its notification shade), then the phone app: the trackpad, the trackpad
+with the phone keyboard open, every Omarchy keybinding with a search box, in-app
+browser chords, and the terminal page. The mirror streams the phone's screen over
+the paired connection — no adb, no scrcpy.
 
 ## Features
 
