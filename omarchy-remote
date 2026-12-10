@@ -1093,7 +1093,9 @@ class MirrorSession:
 
     # A slow viewer must not make the mirror minutes late: drop the oldest
     # queued chunks instead of growing without bound.
-    MAX_QUEUED = 240
+    # Roughly ten seconds of chunks at the mirror's usual rate: enough that a
+    # short stall on this side never touches the phone's pace.
+    MAX_QUEUED = 900
 
     def __init__(self):
         self.video = queue.Queue(maxsize=self.MAX_QUEUED)
@@ -1171,16 +1173,28 @@ class MirrorSession:
             touch_client()
 
     def push_video(self, data):
+        """Hand a chunk to the viewer, waiting until there is room for it.
+
+        Losing a chunk is not a small cosmetic problem: H.265 frames reference
+        earlier ones, so one missing piece makes every later frame undecodable
+        and the window freezes on the last good picture while the stream keeps
+        arriving. Waiting here passes the delay back through TCP, and the phone
+        simply encodes a little slower.
+        """
         if not data:
             return
-        try:
-            self.video.put_nowait(data)
-        except queue.Full:
+        self.stats["chunks"] = self.stats.get("chunks", 0) + 1
+        self.stats["bytes"] = self.stats.get("bytes", 0) + len(data)
+        while True:
             try:
-                self.video.get_nowait()
-                self.video.put_nowait(data)
-            except (queue.Empty, queue.Full):
-                pass
+                self.video.put(data, timeout=0.5)
+                self.stats["queued"] = self.video.qsize()
+                return
+            except queue.Full:
+                if not self.requested:
+                    return
+                # Still asked for, still no room: keep waiting. The phone
+                # throttles itself through TCP instead of corrupting the stream.
 
     def push_input(self, payload):
         if not self.requested:
@@ -1833,6 +1847,12 @@ class Handler(BaseHTTPRequestHandler):
             if action == "stop":
                 MIRROR.stop()
                 return self._send(200, {"ok": True, "mirror": MIRROR.state()})
+            if action == "keyframe":
+                # A decoder that attached mid-stream has no reference frames.
+                # Ask the phone for an immediate IDR instead of waiting for the
+                # next scheduled one.
+                MIRROR.push_input({"t": "keyframe"})
+                return self._send(200, {"ok": True})
             if action == "control":
                 # The phone reports whether its accessibility service is on.
                 MirrorControl.set(body.get("available"))

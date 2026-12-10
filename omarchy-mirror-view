@@ -2,9 +2,10 @@
 """omarchy-mirror-view — show the phone's screen and drive it.
 
 Spawned by the remote service when the bar's mirror button is pressed. It reads
-the H.264 stream the phone sends over the paired TLS connection, decodes it with
-ffmpeg and draws it in a GTK4 window. Mouse and keyboard events are posted back
-to the service and injected on the phone by its accessibility service.
+the H.265 stream the phone sends over the paired TLS connection, decodes it on
+the GPU where ffmpeg can, and draws it inside a phone-shaped window. Mouse and
+keyboard events are posted back to the service and applied on the phone by its
+accessibility service.
 
 No adb, no scrcpy, no USB: the phone captures itself.
 """
@@ -31,8 +32,13 @@ APP = "omarchy-mirror-view"
 RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-remote")
 STATE_FILE = os.path.join(RUNTIME, "state.json")
 TOKEN_FILE = os.path.join(RUNTIME, "token")
-TITLE = "Phone Mirror"
 LOG_FILE = os.path.join(RUNTIME, "mirror-view.log")
+TITLE = "Phone Mirror"
+
+# Decode width. The phone's own resolution is far larger than the window, and a
+# raw frame is four bytes per pixel; this keeps a frame small while staying
+# sharp at the default window size.
+DECODE_WIDTH = 540
 
 
 def log(message):
@@ -42,24 +48,18 @@ def log(message):
     except OSError:
         pass
 
-# Decode width. The phone's own resolution is far larger than the window and a
-# raw frame is three bytes per pixel: this keeps a frame near 3 MB while still
-# being sharp at the default window size.
-DECODE_WIDTH = 540
-
 
 def hardware_decoders():
     """ffmpeg's hardware acceleration backends on this computer.
 
     Decoding a 1220x2712 stream in software keeps two cores busy for as long as
-    the window is open. Every desktop that runs this has some GPU decode path,
-    so ask ffmpeg once what it can use and prefer it.
+    the window is open (and software HEVC is far heavier than H.264), so prefer
+    the GPU whenever ffmpeg has a path to it.
     """
     try:
         result = subprocess.run(["ffmpeg", "-hide_banner", "-hwaccels"],
                                 capture_output=True, text=True, timeout=10)
-        listed = {line.strip().lower() for line in result.stdout.splitlines()}
-        return listed
+        return {line.strip().lower() for line in result.stdout.splitlines()}
     except (OSError, subprocess.SubprocessError):
         return set()
 
@@ -80,11 +80,7 @@ def local_connection(timeout=15):
 
 
 def stream_info():
-    """Frame size of the live capture, as the phone reported it.
-
-    The video stream is raw H.264, which does not carry a usable size for a
-    raw-pixel decoder, so the size comes from the service's state instead.
-    """
+    """Frame size and codec of the live capture, as the phone reported them."""
     try:
         connection, token = local_connection(timeout=5)
         connection.request("GET", "/api/state", headers={"X-Token": token})
@@ -100,7 +96,7 @@ def stream_info():
 
 
 class InputSender:
-    """Posts input events to the service, in order, without blocking the UI."""
+    """Posts input events to the service, in order, off the UI thread."""
 
     def __init__(self):
         self.queue = queue.Queue()
@@ -111,6 +107,7 @@ class InputSender:
 
     def _run(self):
         connection = None
+        token = ""
         while True:
             event = self.queue.get()
             if event is None:
@@ -136,8 +133,13 @@ class Stream:
     def __init__(self):
         self.frames = queue.Queue(maxsize=2)
         self.size = (0, 0)
+        self.codec = "hevc"
         self.lock = threading.Lock()
         self.stop = threading.Event()
+        # Decoder errors mean the bitstream lost a reference frame, after which
+        # the decoder freezes on the last image for ever. Counting them lets the
+        # session restart and resynchronise on the next keyframe.
+        self.errors = 0
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -152,8 +154,8 @@ class Stream:
                 time.sleep(0.6)
 
     def _one_session(self):
-        # Wait for the phone to start: the window may be opened moments before
-        # the capture begins, and there is nothing to decode until it does.
+        # Wait for the phone to start: the window may open moments before the
+        # capture begins, and there is nothing to decode until it does.
         info = {}
         for _ in range(60):
             if self.stop.is_set():
@@ -168,32 +170,26 @@ class Stream:
             log("no frame size from the service; waiting")
             return
 
-        log(f"connecting for {width}x{height}")
-        connection, token = local_connection(timeout=None)
-        connection.request("GET", "/api/mirror/video", headers={"X-Token": token})
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError(f"HTTP {response.status}")
-        log("stream open")
-
-        # The frame size must be exactly what ffmpeg produces: the reader
-        # counts bytes, and a one-pixel disagreement leaves it waiting forever
-        # on a frame that never arrives (which looked like a frozen first
-        # image). Compute it here, in whole even numbers, and hand ffmpeg those
-        # same two numbers instead of letting it round on its own.
+        # The frame size must be exactly what ffmpeg produces: the reader counts
+        # bytes, and a one-pixel disagreement leaves it waiting for ever on a
+        # frame that never arrives. Compute it here, in whole even numbers, and
+        # hand ffmpeg those same two numbers instead of letting it round.
         out_w = min(DECODE_WIDTH, width) // 2 * 2
         out_h = max(2, int(round(height * out_w / width)) // 2 * 2)
         with self.lock:
             self.size = (out_w, out_h)
-        log(f"decoding to {out_w}x{out_h}")
+        self.codec = str(info.get("codec", "h264")).lower()
+        source = "hevc" if self.codec == "hevc" else "h264"
+        log(f"connecting for {width}x{height} -> {out_w}x{out_h} {source}")
 
-        source = "hevc" if str(info.get("codec", "h264")).lower() == "hevc" else "h264"
-        args = ["ffmpeg", "-hide_banner", "-loglevel", "error",
-                # Start decoding on the first keyframe instead of waiting for a
-                # probe buffer to fill: the phone already sent the headers.
-                "-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay",
-                "-probesize", "32", "-analyzeduration", "0"]
         accelerators = hardware_decoders()
+        args = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                # discardcorrupt only: plain `nobuffer` throws away the first
+                # access units while probing, which is exactly what produces
+                # "First slice in a frame missing" and a frozen first picture.
+                # Measured on a 240-frame clip it lost a quarter of the frames.
+                "-fflags", "discardcorrupt", "-flags", "low_delay",
+                "-probesize", "32", "-analyzeduration", "0"]
         if "cuda" in accelerators:
             args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
         elif "vaapi" in accelerators:
@@ -201,27 +197,35 @@ class Stream:
                      "-hwaccel_output_format", "vaapi"]
         args += ["-f", source, "-i", "pipe:0", "-an"]
         if "cuda" in accelerators:
-            # scale_cuda keeps the frame on the GPU, then the single download
-            # hands one RGBA frame to the window.
+            # scale_cuda keeps the frame on the GPU; one download per frame then
+            # hands RGBA pixels to the window.
             args += ["-vf", f"scale_cuda={out_w}:{out_h},"
-                            f"hwdownload,format=nv12,format=rgba"]
+                            "hwdownload,format=nv12,format=rgba"]
         elif "vaapi" in accelerators:
             args += ["-vf", f"scale_vaapi={out_w}:{out_h},"
-                            f"hwdownload,format=nv12,format=rgba"]
+                            "hwdownload,format=nv12,format=rgba"]
         else:
             args += ["-vf", f"scale={out_w}:{out_h}:flags=fast_bilinear"]
         args += ["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]
-        log(f"decoder: {source} "
-            f"{'cuda' if 'cuda' in accelerators else 'vaapi' if 'vaapi' in accelerators else 'software'}"
-            f" {out_w}x{out_h}")
+
+        backend = ("cuda" if "cuda" in accelerators
+                   else "vaapi" if "vaapi" in accelerators else "software")
+        log(f"decoder: {source} on {backend}")
+
+        self.errors = 0
+        connection, token = local_connection(timeout=None)
+        connection.request("GET", "/api/mirror/video", headers={"X-Token": token})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ValueError(f"HTTP {response.status}")
+        log("stream open")
+
         process = subprocess.Popen(
             args,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, bufsize=0)
-        # A decoder that stops mid-frame is the hardest failure to see; keep
-        # its stderr where the user (and a bug report) can find it.
-        threading.Thread(target=self._log_stderr, args=(process,), daemon=True).start()
-
+        threading.Thread(target=self._log_stderr, args=(process,),
+                         daemon=True).start()
         reader = threading.Thread(
             target=self._read_frames, args=(process, out_w, out_h), daemon=True)
         reader.start()
@@ -246,31 +250,38 @@ class Stream:
                 pass
             reader.join(timeout=2)
             connection.close()
+            if self.errors >= 20:
+                raise ValueError(f"decoder lost sync ({self.errors} errors)")
 
     def _log_stderr(self, process):
         for line in iter(process.stderr.readline, b""):
             text = line.decode("utf-8", "replace").strip()
-            if text:
-                log(f"ffmpeg: {text}")
+            if not text:
+                continue
+            log(f"ffmpeg: {text}")
+            lowered = text.lower()
+            if ("error" in lowered or "could not find ref" in lowered
+                    or "non-existing pps" in lowered or "invalid data" in lowered):
+                self.errors += 1
 
     def _read_frames(self, process, out_w, out_h):
         frame_bytes = out_w * out_h * 4
         view = memoryview(bytearray(frame_bytes))
         stdout = process.stdout
+        count = 0
         while not self.stop.is_set():
             # A pipe read returns whatever is available, not the requested
             # length, so a frame has to be assembled across several reads.
-            global_frames = getattr(self, "_count", 0)
             filled = 0
             while filled < frame_bytes:
-                count = stdout.readinto(view[filled:])
-                if not count:
+                got = stdout.readinto(view[filled:])
+                if not got:
                     log("decoder closed")
                     return
-                filled += count
-            self._count = global_frames + 1
-            if self._count in (1, 2, 3) or self._count % 120 == 0:
-                log(f"decoded frame {self._count}")
+                filled += got
+            count += 1
+            if count in (1, 2, 3) or count % 300 == 0:
+                log(f"decoded frame {count}")
             data = bytes(view)
             # Keep only the newest frame: a stalled UI must not build a backlog
             # that makes the mirror lag further and further behind.
@@ -290,7 +301,7 @@ class Stream:
 PHONE_CSS = """
 window { background: transparent; }
 .phone-body {
-  background: linear-gradient(160deg, #33383e 0%, #1b1e21 45%, #111315 100%);
+  background: linear-gradient(160deg, #34393f 0%, #1b1e21 45%, #101214 100%);
   border-radius: 46px;
   padding: 13px;
   box-shadow: 0 18px 50px rgba(0, 0, 0, 0.55),
@@ -325,17 +336,15 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.press_at = (0.0, 0.0)
         self.last_at = (0.0, 0.0)
         self.shown_first_frame = False
-        # A phone-shaped window: the real aspect ratio is only known once the
-        # service reports the capture size, so start with a common 9:19.5 and
-        # resize when the number arrives.
+        # A phone-shaped window: the real aspect ratio arrives with the first
+        # capture report, so start with a common 9:19.5.
         self.device_size = (1080, 2340)
+        self.win_size = (571, 1206)
 
         # No title bar and no window buttons: the window is the phone.
         self.set_decorated(False)
-        self.set_resizable(True)
-        # Some GTK themes still draw a header through the window handle; make
-        # sure there is none and the shadow stays inside our own frame.
         self.set_hide_on_close(False)
+
         provider = Gtk.CssProvider()
         provider.load_from_data(PHONE_CSS.encode("utf-8"))
         Gtk.StyleContext.add_provider_for_display(
@@ -354,8 +363,8 @@ class MirrorWindow(Gtk.ApplicationWindow):
         loading.set_valign(Gtk.Align.CENTER)
         logo = Gtk.Image()
         try:
-            logo.set_from_file(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                            "mirror-logo.svg"))
+            logo.set_from_file(os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "mirror-logo.svg"))
         except (OSError, GLib.Error):
             pass
         logo.set_pixel_size(96)
@@ -367,10 +376,8 @@ class MirrorWindow(Gtk.ApplicationWindow):
         title.add_css_class("loading-title")
         subtitle = Gtk.Label(label="Keep the phone unlocked for a moment")
         subtitle.add_css_class("loading-sub")
-        loading.append(logo)
-        loading.append(spinner)
-        loading.append(title)
-        loading.append(subtitle)
+        for widget in (logo, spinner, title, subtitle):
+            loading.append(widget)
 
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
@@ -383,6 +390,7 @@ class MirrorWindow(Gtk.ApplicationWindow):
         # -- the phone around the screen --------------------------------------
         self.screen_overlay = Gtk.Overlay()
         self.screen_overlay.set_child(self.stack)
+
         self.camera = Gtk.Box()
         self.camera.add_css_class("punch-hole")
         self.camera.set_halign(Gtk.Align.CENTER)
@@ -398,26 +406,25 @@ class MirrorWindow(Gtk.ApplicationWindow):
         overlay = Gtk.Overlay()
         overlay.set_child(body)
 
-        # Side keys: real phones have them, and they sit at the very edge of the
-        # window, just outside the body's rounded corner.
         keys = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
         keys.set_halign(Gtk.Align.END)
         keys.set_valign(Gtk.Align.START)
         keys.set_margin_top(120)
         keys.set_can_target(False)
-        for css, height in (("volume-key", 36), ("volume-key", 36), ("power-key", 58)):
+        for css, height in (("volume-key", 36), ("volume-key", 36),
+                            ("power-key", 58)):
             key = Gtk.Box()
             key.add_css_class(css)
             key.set_size_request(4, height)
             key.set_halign(Gtk.Align.END)
             key.set_can_target(False)
             keys.append(key)
-        if not self.device_size[0] > 0:
-            pass
         overlay.add_overlay(keys)
         self.set_child(overlay)
 
         # -- input -------------------------------------------------------------
+        # Pointer events go to the phone. Nothing here moves the window: with
+        # no title bar the frame is fixed, and a click must always be a tap.
         motion = Gtk.EventControllerMotion()
         motion.connect("motion", self._on_motion)
         self.picture.add_controller(motion)
@@ -437,19 +444,16 @@ class MirrorWindow(Gtk.ApplicationWindow):
         key.connect("key-pressed", self._on_key)
         self.add_controller(key)
 
-        # No title bar and no buttons, so moving has to be a gesture on the
-        # frame itself. A press on the screen still taps the phone; only a drag
-        # that starts on the plastic moves the window.
-        drag = Gtk.GestureDrag()
-        drag.set_button(Gdk.BUTTON_PRIMARY)
-        drag.connect("drag-begin", self._on_window_drag_begin)
-        drag.connect("drag-update", self._on_window_drag_update)
-        body.add_controller(drag)
+        self.connect("close-request", self._on_close)
 
         self.stream.start()
         GLib.timeout_add(15, self._tick)
         self._size_to_device()
         GLib.timeout_add(600, self._keep_above)
+
+    def _on_close(self, *_args):
+        self.stream.stop.set()
+        return False
 
     # -- window shape ---------------------------------------------------------
 
@@ -465,18 +469,13 @@ class MirrorWindow(Gtk.ApplicationWindow):
         return 1920, 1080
 
     def _size_to_device(self):
-        """Make the window the phone's real shape, bezel included.
-
-        A fixed 420x900 window cut the phone's own 9:19.5 screen into someone
-        else's proportions. The capture size is the truth; the bezel and the
-        window around it are derived from it.
-        """
+        """Make the window the phone's real shape, bezel included."""
         width, height = self.device_size
         if width <= 0 or height <= 0:
             return
         monitor_w, monitor_h = self._monitor()
         bezel = 13
-        screen_h = min(int(monitor_h * 0.86), 1180)
+        screen_h = min(int(monitor_h * 0.84), 1180)
         screen_w = max(160, int(round(screen_h * width / height)))
         while screen_w + 2 * bezel > monitor_w * 0.5 and screen_h > 300:
             screen_h -= 20
@@ -491,13 +490,14 @@ class MirrorWindow(Gtk.ApplicationWindow):
         """Ask Hyprland to float, size and pin this window.
 
         hyprctl finds the compositor through XDG_RUNTIME_DIR; when the service
-        runs with a runtime directory that is not the login one, try the usual
-        location as well instead of silently doing nothing.
+        runs with a different runtime directory, fall back to the login one
+        instead of silently doing nothing.
         """
         candidates = [os.environ.get("XDG_RUNTIME_DIR", "")]
         fallback = f"/run/user/{os.getuid()}"
         if fallback not in candidates:
             candidates.append(fallback)
+        out = ""
         for runtime in candidates:
             env = dict(os.environ)
             if runtime:
@@ -514,28 +514,55 @@ class MirrorWindow(Gtk.ApplicationWindow):
                 return
         log(f"hyprctl could not reach the compositor: {out[:100]}")
 
-    def _place(self, win_w, win_h, pin=True):  # noqa: D401 - see below
+    def _place(self, win_w, win_h, pin=True):
         """Float, size and pin the window; Hyprland owns geometry on Wayland."""
         if not self.get_mapped():
-            log(f"place: not mapped yet ({win_w}x{win_h})")
             return False
         selector = f"pid:{os.getpid()}"
-        log(f"place: {win_w}x{win_h} for {selector}")
-        self._hyprctl("dispatch", f'hl.dsp.window.float({{window="{selector}", mode="on"}})')
+        self._hyprctl("dispatch",
+                      f'hl.dsp.window.float({{window="{selector}", mode="on"}})')
         self._hyprctl("dispatch",
                       f'hl.dsp.window.resize({{window="{selector}", x={win_w}, y={win_h}}})')
         self._hyprctl("dispatch",
                       f'hl.dsp.window.center({{window="{selector}"}})')
         if pin:
-            # Pinned in Hyprland means above every other window, which is what
-            # a phone mirror should be while you are using it.
-            self._hyprctl("dispatch", f'hl.dsp.window.pin({{window="{selector}"}})')
+            # The rule in the user's Hyprland config already floats and pins a
+            # window with this class; this covers a session where that rule is
+            # missing. Pinning only works once the window really is floating, so
+            # confirm that first instead of firing into the void.
+            state = self._window_state(selector)
+            if state and not state.get("floating"):
+                self._hyprctl("dispatch",
+                              f'hl.dsp.window.float({{window="{selector}", mode="on"}})')
+                time.sleep(0.15)
+                state = self._window_state(selector)
+            if state and not state.get("pinned"):
+                self._hyprctl("dispatch",
+                              f'hl.dsp.window.pin({{window="{selector}"}})')
         return False
 
+    def _window_state(self, selector):
+        """This window's floating/pinned flags, from hyprctl."""
+        candidates = [os.environ.get("XDG_RUNTIME_DIR", ""),
+                      f"/run/user/{os.getuid()}"]
+        for runtime in candidates:
+            env = dict(os.environ)
+            if runtime:
+                env["XDG_RUNTIME_DIR"] = runtime
+            try:
+                result = subprocess.run(["hyprctl", "clients", "-j"],
+                                        capture_output=True, text=True,
+                                        timeout=5, env=env)
+                for client in json.loads(result.stdout or "[]"):
+                    if client.get("class") == "org.omarchyremote.MirrorView":
+                        return client
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+        return None
+
     def _keep_above(self):
-        size = getattr(self, "win_size", None)
-        if size:
-            self._place(size[0], size[1])
+        width, height = self.win_size
+        self._place(width, height)
         return False
 
     # -- geometry ---------------------------------------------------------
@@ -586,27 +613,6 @@ class MirrorWindow(Gtk.ApplicationWindow):
             self._size_to_device()
         return True
 
-    # -- moving the window -------------------------------------------------
-
-    def _on_window_drag_begin(self, _gesture, x, y):
-        # Let the compositor move the window: with a client-side frame and no
-        # title bar, an interactive move is the only way to drag it, and the
-        # compositor is the only side that knows where the pointer goes.
-        surface = self.get_surface()
-        seat = self.get_display().get_default_seat()
-        device = seat.get_pointer() if seat is not None else None
-        if surface is None or device is None:
-            return
-        try:
-            # A timestamp of 0 asks for "now", which is what a user drag is.
-            surface.begin_move(device, Gdk.BUTTON_PRIMARY, x, y, 0)
-        except (TypeError, GLib.Error) as error:
-            log(f"begin_move failed: {error}")
-
-    def _on_window_drag_update(self, _gesture, offset_x, offset_y):
-        # Hyprland does the actual moving; nothing to do per frame.
-        pass
-
     # -- input ------------------------------------------------------------
 
     def _on_motion(self, _controller, x, y):
@@ -630,11 +636,14 @@ class MirrorWindow(Gtk.ApplicationWindow):
         distance = abs(x - self.press_at[0]) + abs(y - self.press_at[1])
         if distance < 12:
             self.sender.send({"t": "tap",
-                              "x": round(start[0], 4), "y": round(start[1], 4)})
+                              "x": round(start[0], 4),
+                              "y": round(start[1], 4)})
         else:
             self.sender.send({"t": "drag",
-                              "x0": round(start[0], 4), "y0": round(start[1], 4),
-                              "x1": round(end[0], 4), "y1": round(end[1], 4),
+                              "x0": round(start[0], 4),
+                              "y0": round(start[1], 4),
+                              "x1": round(end[0], 4),
+                              "y1": round(end[1], 4),
                               "ms": 160})
 
     def _on_scroll(self, _controller, _dx, dy):
@@ -643,8 +652,10 @@ class MirrorWindow(Gtk.ApplicationWindow):
         point = self._normalize(*self.last_at)
         if point is None:
             return
-        self.sender.send({"t": "scroll", "x": round(point[0], 4),
-                          "y": round(point[1], 4), "dy": round(dy * 0.5, 4)})
+        self.sender.send({"t": "scroll",
+                          "x": round(point[0], 4),
+                          "y": round(point[1], 4),
+                          "dy": round(dy * 0.5, 4)})
         return True
 
     def _on_key(self, _controller, keyval, _keycode, state):
@@ -652,10 +663,9 @@ class MirrorWindow(Gtk.ApplicationWindow):
             return False
         name = Gdk.keyval_name(keyval) or ""
         control = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        # Ctrl+W / Ctrl+Q close the window: without a title bar there is no
+        # other obvious way out, and the phone keeps Back for Escape.
         if control and name.lower() in ("w", "q"):
-            self.close()
-            return True
-        if name == "F4" and bool(state & Gdk.ModifierType.ALT_MASK):
             self.close()
             return True
         special = {"Return": "enter", "KP_Enter": "enter",
@@ -673,28 +683,16 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
 
 class MirrorApp(Gtk.Application):
-    def __init__(self, view_only, parent_pid):
+    def __init__(self, view_only):
         super().__init__(application_id="org.omarchyremote.MirrorView")
         self.view_only = view_only
-        self.parent_pid = parent_pid
 
     def do_activate(self):
         window = MirrorWindow(self, view_only=self.view_only)
         window.present()
-        # Geometry and pinning need a mapped window; do it now and once more in
-        # case the compositor assigned the surface a moment later.
+        # Geometry and pinning need a mapped window; retry shortly after.
         GLib.timeout_add(120, window._keep_above)
         GLib.timeout_add(700, window._keep_above)
-        if self.parent_pid:
-            GLib.timeout_add_seconds(1, self._watch_parent)
-
-    def _watch_parent(self):
-        try:
-            os.kill(self.parent_pid, 0)
-        except OSError:
-            self.quit()
-            return False
-        return True
 
 
 def main():
@@ -706,7 +704,7 @@ def main():
     if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
         print(f"{APP}: the remote service is not running", file=sys.stderr)
         return 1
-    return MirrorApp(args.view, args.parent_pid).run([sys.argv[0]])
+    return MirrorApp(args.view).run([sys.argv[0]])
 
 
 if __name__ == "__main__":
