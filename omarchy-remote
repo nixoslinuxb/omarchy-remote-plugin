@@ -1111,6 +1111,12 @@ class MirrorSession:
         self.viewer = None
         self.view_only = False
         self.source = "screen"
+        # Picture quality the phone should aim for. Kept here (not on the
+        # phone) so a viewer or the bar can change it without an APK update.
+        self.fps = 60
+        self.bitrate = 16_000_000
+        # Decode width the window should ask ffmpeg for.
+        self.scale = 720
         self.info = {}
         self.lock = threading.Lock()
         # Bumped on every start/stop. A reader that was blocked when the
@@ -1142,12 +1148,31 @@ class MirrorSession:
             except queue.Empty:
                 return
 
-    def start(self, view_only=False, source="screen"):
+    def quality(self):
+        return {"fps": self.fps, "bitrate": self.bitrate, "scale": self.scale}
+
+    def start(self, view_only=False, source="screen", fps=None, bitrate=None,
+              scale=None):
         with self.lock:
             if self.requested and self.viewer and self.viewer.poll() is None:
                 return True
             self.view_only = view_only
             self.source = "camera" if source == "camera" else "screen"
+            try:
+                if fps:
+                    self.fps = max(15, min(120, int(fps)))
+            except (TypeError, ValueError):
+                pass
+            try:
+                if bitrate:
+                    self.bitrate = max(2_000_000, min(60_000_000, int(bitrate)))
+            except (TypeError, ValueError):
+                pass
+            try:
+                if scale:
+                    self.scale = max(240, min(1440, int(scale)))
+            except (TypeError, ValueError):
+                pass
             self.generation += 1
             self.drain("video")
             self.drain("audio")
@@ -1158,6 +1183,7 @@ class MirrorSession:
             self.stats = {"since": int(time.time()), "generation": self.generation}
             command = [sys.executable, MIRROR_VIEW_BIN,
                        "--parent-pid", str(os.getpid())]
+            viewer_env = dict(os.environ, OMARCHY_MIRROR_SCALE=str(self.scale))
             if view_only:
                 command.append("--view")
             if self.source == "camera":
@@ -1165,6 +1191,7 @@ class MirrorSession:
             try:
                 self.viewer = subprocess.Popen(
                     command,
+                    env=viewer_env,
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
@@ -1261,6 +1288,9 @@ class MirrorSession:
                 "viewOnly": self.view_only,
                 "info": self.info,
                 "source": self.source,
+                "fps": self.fps,
+                "bitrate": self.bitrate,
+                "scale": self.scale,
                 "videoEpoch": self.video_epoch,
                 "audioEpoch": self.audio_epoch,
                 "stats": self.stats,
@@ -1987,7 +2017,10 @@ class Handler(BaseHTTPRequestHandler):
             action = str(body.get("action") or "")
             if action == "start":
                 ok = MIRROR.start(view_only=bool(body.get("viewOnly")),
-                                  source=str(body.get("source") or "screen"))
+                                  source=str(body.get("source") or "screen"),
+                                  fps=body.get("fps"),
+                                  bitrate=body.get("bitrate"),
+                                  scale=body.get("scale"))
                 return self._send(200 if ok else 500, {"ok": ok, "mirror": MIRROR.state()})
             if action == "stop":
                 MIRROR.stop()

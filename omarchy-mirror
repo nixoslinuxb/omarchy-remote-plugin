@@ -10,6 +10,8 @@ Usage:
   omarchy-mirror            toggle: open the mirror, or close it when open
   omarchy-mirror --view     open it without sending keyboard and mouse
   omarchy-mirror --camera   mirror the phone's camera instead of its screen
+  omarchy-mirror --fps 120 --bitrate 24000000 --scale 1080
+                            ask for a faster, sharper stream
   omarchy-mirror --stop     close an open mirror
 """
 
@@ -70,6 +72,12 @@ def main():
                         help="mirror the phone's camera instead of its screen")
     parser.add_argument("--stop", action="store_true", help="close the mirror")
     parser.add_argument("--wifi", action="store_true", help="accepted for compatibility")
+    parser.add_argument("--fps", type=int, default=0,
+                        help="frame rate to ask the phone for (15-120, default 60)")
+    parser.add_argument("--bitrate", type=int, default=0,
+                        help="video bitrate in bits/s (default 16 Mbit/s)")
+    parser.add_argument("--scale", type=int, default=0,
+                        help="decode width in pixels (480-1440, default 720)")
     args = parser.parse_args()
 
     if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
@@ -88,10 +96,13 @@ def main():
             local_request("POST", "/api/mirror", {"action": "stop"})
             return 0
 
-        result = local_request(
-            "POST", "/api/mirror",
-            {"action": "start", "viewOnly": bool(args.view),
-             "source": "camera" if args.camera else "screen"})
+        payload = {"action": "start", "viewOnly": bool(args.view),
+                   "source": "camera" if args.camera else "screen"}
+        if args.fps:
+            payload["fps"] = args.fps
+        if args.bitrate:
+            payload["bitrate"] = args.bitrate
+        result = local_request("POST", "/api/mirror", payload)
         if not result.get("ok"):
             notify(APP, "Could not open the mirror window.")
             return 1

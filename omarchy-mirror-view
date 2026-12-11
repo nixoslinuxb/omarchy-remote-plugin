@@ -38,9 +38,13 @@ LOG_FILE = os.path.join(RUNTIME, "mirror-view.log")
 TITLE = "Phone Mirror"
 
 # Decode width. The phone's own resolution is far larger than the window, and a
-# raw frame is four bytes per pixel; this keeps a frame small while staying
-# sharp at the default window size.
-DECODE_WIDTH = 540
+# raw frame is four bytes per pixel, so this trades sharpness against the cost
+# of one memcpy per frame. 720 keeps 1080p-class text readable; raise it with
+# OMARCHY_MIRROR_SCALE=1080 when the window is maximised.
+try:
+    DECODE_WIDTH = max(240, min(1440, int(os.environ.get("OMARCHY_MIRROR_SCALE", "720"))))
+except ValueError:
+    DECODE_WIDTH = 720
 
 # Recordings land here, next to the other things this computer shares.
 RECORD_DIR = os.path.join(
@@ -886,7 +890,9 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
         self.stream.start()
         AUDIO.start()
-        GLib.timeout_add(15, self._tick)
+        # 8 ms ≈ 125 Hz: fast enough that a 60 or 120 fps stream is drawn as it
+        # arrives instead of being sampled down by the frame timer.
+        GLib.timeout_add(8, self._tick)
         self._size_to_device()
         GLib.timeout_add(600, self._keep_above)
 
