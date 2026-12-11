@@ -37,7 +37,12 @@ the paired connection — no adb, no scrcpy.
   No USB, no adb and no scrcpy: the phone captures its own screen with its
   hardware H.265 encoder, sends it over the same paired TLS connection, and
   applies the computer's input through its accessibility service. The window
-  decodes on the GPU when ffmpeg has one (cuda or vaapi).
+  decodes on the GPU when ffmpeg has one (cuda or vaapi). Inside the window:
+  **audio** plays with the picture (Android 10+, when the app allows capture);
+  the round button or **Ctrl+R** **records** to `~/Videos/Phone Mirror/` as one
+  MP4 with video and audio; the ⇄ button switches between the phone's **screen**
+  and its **camera**; and **dropping files** on the window queues them for the
+  phone through the same outbox the Nautilus item uses.
 - **Shortcuts and typing**: the phone lists every Omarchy binding and runs it
   on this computer, and can also send in-app chords such as Ctrl+W or Ctrl+Tab
   to the focused window with `wtype`.

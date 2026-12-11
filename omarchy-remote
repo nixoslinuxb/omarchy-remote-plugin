@@ -1104,11 +1104,13 @@ class MirrorSession:
 
     def __init__(self):
         self.video = queue.Queue(maxsize=self.MAX_QUEUED)
+        self.audio = queue.Queue(maxsize=self.MAX_QUEUED)
         self.input = queue.Queue()
         self.requested = False
         self.streaming = False
         self.viewer = None
         self.view_only = False
+        self.source = "screen"
         self.info = {}
         self.lock = threading.Lock()
         # Bumped on every start/stop. A reader that was blocked when the
@@ -1121,24 +1123,34 @@ class MirrorSession:
         # a decoder that joined late). Only the video path cares: the viewer
         # reconnects and asks for the new size, while input keeps flowing.
         self.video_epoch = 0
+        # Bumped when the audio track's format changes (or a track appears
+        # after the stream started), so the audio decoder rebuilds.
+        self.audio_epoch = 0
         # Diagnostics for the window title and for /api/state.
         self.stats = {}
 
     def drain(self, which):
-        target = self.video if which == "video" else self.input
+        if which == "video":
+            target = self.video
+        elif which == "audio":
+            target = self.audio
+        else:
+            target = self.input
         while True:
             try:
                 target.get_nowait()
             except queue.Empty:
                 return
 
-    def start(self, view_only=False):
+    def start(self, view_only=False, source="screen"):
         with self.lock:
             if self.requested and self.viewer and self.viewer.poll() is None:
                 return True
             self.view_only = view_only
+            self.source = "camera" if source == "camera" else "screen"
             self.generation += 1
             self.drain("video")
+            self.drain("audio")
             self.drain("input")
             self.requested = True
             self.streaming = False
@@ -1148,6 +1160,8 @@ class MirrorSession:
                        "--parent-pid", str(os.getpid())]
             if view_only:
                 command.append("--view")
+            if self.source == "camera":
+                command.append("--camera")
             try:
                 self.viewer = subprocess.Popen(
                     command,
@@ -1201,6 +1215,25 @@ class MirrorSession:
                 # Still asked for, still no room: keep waiting. The phone
                 # throttles itself through TCP instead of corrupting the stream.
 
+    def push_audio(self, data):
+        """Hand an audio chunk to the viewer.
+
+        Audio is AAC/Opus in fixed-size frames, so dropping one is a click, not
+        a permanently corrupt stream: wait like video does, but give up as soon
+        as the session ends.
+        """
+        if not data:
+            return
+        self.stats["audioChunks"] = self.stats.get("audioChunks", 0) + 1
+        self.stats["audioBytes"] = self.stats.get("audioBytes", 0) + len(data)
+        while True:
+            try:
+                self.audio.put(data, timeout=0.5)
+                return
+            except queue.Full:
+                if not self.requested:
+                    return
+
     def push_input(self, payload):
         if not self.requested:
             return
@@ -1211,18 +1244,25 @@ class MirrorSession:
         is a different geometry than the one being decoded."""
         old = (self.info.get("w"), self.info.get("h"))
         new = (info.get("w"), info.get("h"))
+        old_audio = (self.info.get("audio"), self.info.get("audioRate"))
+        new_audio = (info.get("audio"), info.get("audioRate"))
         self.info = info
         if old != new:
             self.video_epoch += 1
             # Anything still queued belongs to the old geometry.
             self.drain("video")
+        if old_audio != new_audio:
+            self.audio_epoch += 1
+            self.drain("audio")
 
     def state(self):
         return {"requested": self.requested,
                 "streaming": self.streaming,
                 "viewOnly": self.view_only,
                 "info": self.info,
+                "source": self.source,
                 "videoEpoch": self.video_epoch,
+                "audioEpoch": self.audio_epoch,
                 "stats": self.stats,
                 "control": MirrorControl.available()}
 
@@ -1499,6 +1539,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, {"error": "unauthorized"})
             return self._mirror_video_out()
 
+        if path == "/api/mirror/audio":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._mirror_audio_out()
+
         if path == "/api/mirror/input":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
@@ -1608,6 +1653,76 @@ class Handler(BaseHTTPRequestHandler):
                 print(f"omarchy-remote: mirror upload ended: {reason} "
                       f"({chunks} chunks, {total} bytes)", flush=True)
         return self._send(200, {"ok": True})
+
+    def _mirror_audio_in(self):
+        """Receives the phone's audio elementary stream."""
+        if not MIRROR.requested:
+            return self._send(409, {"error": "no mirror session"})
+        self.connection.settimeout(MIRROR_IDLE_TIMEOUT)
+        self.close_connection = True
+        generation = MIRROR.generation
+        got_header = False
+        chunks = 0
+        total = 0
+        reason = "eof"
+        try:
+            for chunk in self._read_chunked():
+                if MIRROR.generation != generation:
+                    reason = "session ended"
+                    break
+                if not got_header:
+                    newline = chunk.find(b"\n")
+                    if newline >= 0:
+                        try:
+                            info = json.loads(chunk[:newline] or b"{}")
+                        except ValueError:
+                            info = {}
+                        # Only the audio fields; the video header owns w/h.
+                        MIRROR.adopt_info({**MIRROR.info,
+                                           "audio": info.get("audio") or "aac",
+                                           "audioRate": int(info.get("rate") or 48000),
+                                           "audioChannels": int(info.get("channels") or 2)})
+                        got_header = True
+                        chunk = chunk[newline + 1:]
+                    else:
+                        continue
+                if chunk:
+                    MIRROR.push_audio(chunk)
+                    chunks += 1
+                    total += len(chunk)
+        except (OSError, ValueError) as error:
+            reason = f"{error.__class__.__name__}: {error}"
+        finally:
+            if MIRROR.generation == generation:
+                MIRROR.stats.update({"audioEnd": reason, "audioChunksTotal": chunks,
+                                     "audioBytesTotal": total})
+                print(f"omarchy-remote: mirror audio ended: {reason} "
+                      f"({chunks} chunks, {total} bytes)", flush=True)
+        return self._send(200, {"ok": True})
+
+    def _mirror_audio_out(self):
+        """Serves the phone's audio to the mirror window."""
+        if not MIRROR.requested:
+            return self._send(409, {"error": "no mirror session"})
+        generation = MIRROR.generation
+        epoch = MIRROR.audio_epoch
+        self._begin_chunked("audio/aac")
+        try:
+            while (MIRROR.requested and MIRROR.generation == generation
+                   and MIRROR.audio_epoch == epoch):
+                try:
+                    item = MIRROR.audio.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                self._write_chunk(item)
+        except (OSError, BrokenPipeError):
+            pass
+        finally:
+            try:
+                self._end_chunked()
+            except OSError:
+                pass
+        return None
 
     def _mirror_video_out(self):
         """Serves the phone's stream to the mirror window on this computer."""
@@ -1744,6 +1859,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/mirror/video":
             return self._mirror_video_in()
 
+        # The phone's audio track: one JSON header line, then raw AAC/Opus
+        # frames, delivered on its own connection so a video stall never
+        # starves the sound.
+        if path == "/api/mirror/audio":
+            return self._mirror_audio_in()
+
         # The viewer queues one input event; the phone picks them up from the
         # long-lived GET on the same path.
         if path == "/api/mirror/input":
@@ -1865,7 +1986,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/mirror":
             action = str(body.get("action") or "")
             if action == "start":
-                ok = MIRROR.start(view_only=bool(body.get("viewOnly")))
+                ok = MIRROR.start(view_only=bool(body.get("viewOnly")),
+                                  source=str(body.get("source") or "screen"))
                 return self._send(200 if ok else 500, {"ok": ok, "mirror": MIRROR.state()})
             if action == "stop":
                 MIRROR.stop()

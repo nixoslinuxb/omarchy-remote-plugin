@@ -9,6 +9,7 @@ needs adb, a cable, or a second daemon.
 Usage:
   omarchy-mirror            toggle: open the mirror, or close it when open
   omarchy-mirror --view     open it without sending keyboard and mouse
+  omarchy-mirror --camera   mirror the phone's camera instead of its screen
   omarchy-mirror --stop     close an open mirror
 """
 
@@ -65,6 +66,8 @@ def local_request(method, path, payload=None):
 def main():
     parser = argparse.ArgumentParser(add_help=True)
     parser.add_argument("--view", action="store_true", help="view only, no input")
+    parser.add_argument("--camera", action="store_true",
+                        help="mirror the phone's camera instead of its screen")
     parser.add_argument("--stop", action="store_true", help="close the mirror")
     parser.add_argument("--wifi", action="store_true", help="accepted for compatibility")
     args = parser.parse_args()
@@ -87,7 +90,8 @@ def main():
 
         result = local_request(
             "POST", "/api/mirror",
-            {"action": "start", "viewOnly": bool(args.view)})
+            {"action": "start", "viewOnly": bool(args.view),
+             "source": "camera" if args.camera else "screen"})
         if not result.get("ok"):
             notify(APP, "Could not open the mirror window.")
             return 1

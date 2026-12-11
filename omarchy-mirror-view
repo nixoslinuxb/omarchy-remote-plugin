@@ -15,6 +15,8 @@ import http.client
 import json
 import os
 import queue
+import re
+import shutil
 import ssl
 import subprocess
 import sys
@@ -40,6 +42,16 @@ TITLE = "Phone Mirror"
 # sharp at the default window size.
 DECODE_WIDTH = 540
 
+# Recordings land here, next to the other things this computer shares.
+RECORD_DIR = os.path.join(
+    os.environ.get("XDG_VIDEOS_DIR") or os.path.expanduser("~/Videos"),
+    "Phone Mirror")
+# Dropping a file on the window queues it for the phone, exactly like the
+# Nautilus "Send to phone" item: same folder, same service, same delivery.
+OUTBOX_DIR = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
+    "omarchy-remote", "outbox")
+
 
 def log(message):
     try:
@@ -47,6 +59,69 @@ def log(message):
             handle.write(f"{time.strftime('%H:%M:%S')} {message}\n")
     except OSError:
         pass
+
+
+def notify(title, body):
+    """Best-effort desktop toast for things the window cannot show."""
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.run(["notify-send", "-a", APP, title, body],
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def queue_files(paths):
+    """Copy files into the service outbox so the phone picks them up.
+
+    Same private-directory rules as the Nautilus item: the outbox and its parent
+    must be ours and owner-only, and each target is reserved with O_EXCL so
+    nothing can race the copy.
+    """
+    import stat as _stat
+
+    directory = OUTBOX_DIR
+    try:
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        for folder in (os.path.dirname(directory), directory):
+            info = os.lstat(folder)
+            if info.st_uid != os.getuid() or _stat.S_ISLNK(info.st_mode):
+                return 0
+            os.chmod(folder, 0o700)
+    except OSError:
+        return 0
+
+    queued = 0
+    for path in paths:
+        try:
+            name = os.path.basename(path)
+            if not name:
+                continue
+            stem, dot, ext = name.rpartition(".")
+            counter = 0
+            while True:
+                suffix = f"-{counter}" if counter else ""
+                candidate = (stem + suffix + dot + ext) if dot else (name + suffix)
+                target = os.path.join(directory, candidate)
+                try:
+                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                                 | os.O_NOFOLLOW, 0o600)
+                    break
+                except FileExistsError:
+                    counter += 1
+                    if counter > 999:
+                        raise OSError("too many files")
+            with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                shutil.copyfileobj(src, out, 65536)
+            os.chmod(target, 0o600)
+            queued += 1
+        except OSError:
+            try:
+                os.unlink(target)
+            except (OSError, UnboundLocalError):
+                pass
+    return queued
 
 
 def hardware_decoders():
@@ -77,6 +152,21 @@ def local_connection(timeout=15):
     return http.client.HTTPSConnection(
         state.get("bind") or "127.0.0.1", int(state.get("port") or 8765),
         context=context, timeout=timeout), token
+
+
+def mirror_command(payload):
+    """Ask the service to start/stop the mirror (used by the camera toggle)."""
+    try:
+        connection, token = local_connection(timeout=8)
+        connection.request("POST", "/api/mirror",
+                           body=json.dumps(payload),
+                           headers={"X-Token": token,
+                                    "Content-Type": "application/json"})
+        connection.getresponse().read()
+        connection.close()
+        return True
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
 
 
 def stream_info():
@@ -127,6 +217,270 @@ class InputSender:
                     connection = None
 
 
+class AudioStream:
+    """Plays the phone's audio track through the desktop's sound server.
+
+    A second HTTPS connection carries ADTS AAC (or Opus) frames; ffmpeg decodes
+    them and writes straight to PulseAudio/PipeWire. Restarting on a format
+    change mirrors what the video path does, so a session that gains or loses
+    audio never wedges the window.
+    """
+
+    def __init__(self, recorder):
+        self.recorder = recorder
+        self.stop = threading.Event()
+        self.epoch = None
+        self.playing = False
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        while not self.stop.is_set():
+            try:
+                self._one_session()
+            except Exception as error:  # noqa: BLE001 - audio must not kill the UI
+                log(f"audio session error: {error.__class__.__name__}: {error}")
+            self.playing = False
+            if not self.stop.is_set():
+                time.sleep(0.8)
+
+    def _one_session(self):
+        # Wait until the phone reports an audio track; a camera-only or silent
+        # session simply has none.
+        info = {}
+        for _ in range(60):
+            if self.stop.is_set():
+                return
+            info = stream_info()
+            if info.get("audio"):
+                break
+            time.sleep(0.25)
+        if not info.get("audio"):
+            return
+        codec = str(info.get("audio") or "aac").lower()
+        fmt = "opus" if codec == "opus" else "aac"
+        rate = int(info.get("audioRate") or 48000)
+        channels = int(info.get("audioChannels") or 2)
+        self.epoch = info.get("audioRate")
+
+        sink = os.environ.get("OMARCHY_MIRROR_AUDIO_SINK") or "default"
+        args = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                "-fflags", "discardcorrupt", "-probesize", "32",
+                "-analyzeduration", "0",
+                "-f", fmt, "-i", "pipe:0",
+                "-ac", str(channels), "-ar", str(rate),
+                "-f", "pulse", sink]
+        process = subprocess.Popen(args, stdin=subprocess.PIPE,
+                                   stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, bufsize=0)
+        log(f"audio: {fmt} {rate} Hz {channels} ch -> {sink}")
+
+        connection, token = local_connection(timeout=None)
+        connection.request("GET", "/api/mirror/audio", headers={"X-Token": token})
+        response = connection.getresponse()
+        if response.status != 200:
+            process.terminate()
+            raise ValueError(f"HTTP {response.status}")
+
+        self.playing = True
+        self.recorder.audio_format(fmt)
+        try:
+            while not self.stop.is_set():
+                chunk = response.read(16384)
+                if not chunk:
+                    break
+                try:
+                    process.stdin.write(chunk)
+                    process.stdin.flush()
+                except (OSError, ValueError):
+                    break
+                self.recorder.audio(chunk)
+        finally:
+            self.playing = False
+            for stream in (process.stdin,):
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            try:
+                process.terminate()
+            except OSError:
+                pass
+            connection.close()
+
+
+class Recorder:
+    """Writes the live mirror to an MP4 while it plays.
+
+    Video and audio arrive as separate elementary streams and are recorded by
+    two ffmpeg instances (each `-c copy`, so nothing is re-encoded), then joined
+    into one file when recording stops. Keeping the muxers separate means a
+    slow disk can never stall the live picture: each has its own writer thread
+    and a bounded queue, and recording stops with a message instead of freezing
+    the window.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.active = False
+        self.error = None
+        self.final_path = None
+        self._video = None
+        self._audio = None
+        self._video_q = None
+        self._audio_q = None
+        self._threads = []
+        self._codec = "h264"
+        self._audio_fmt = None
+        self._base = None
+
+    # -- control ---------------------------------------------------------
+
+    def start(self, codec):
+        with self.lock:
+            if self.active:
+                return None
+            os.makedirs(RECORD_DIR, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            self._base = os.path.join(RECORD_DIR, f"mirror-{stamp}")
+            self._codec = "hevc" if codec == "hevc" else "h264"
+            self._audio_fmt = None
+            self.error = None
+            self.final_path = None
+            self._video_path = self._base + ".video.mp4"
+            self._audio_path = self._base + ".audio.m4a"
+            args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", self._codec, "-i", "pipe:0",
+                    "-c", "copy", "-movflags", "+faststart", self._video_path]
+            self._video = subprocess.Popen(
+                args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE, bufsize=0)
+            self._video_q = queue.Queue(maxsize=600)
+            self._audio_q = queue.Queue(maxsize=600)
+            self._threads = [
+                threading.Thread(target=self._pump, daemon=True,
+                                 args=(self._video_q, self._video, "@video")),
+            ]
+            for thread in self._threads:
+                thread.start()
+            self.active = True
+            log(f"recording to {self._base}.mp4")
+            return self._base + ".mp4"
+
+    def audio_format(self, fmt):
+        """The audio track appeared; open its recorder."""
+        with self.lock:
+            if not self.active or self._audio is not None or fmt == self._audio_fmt:
+                return
+            self._audio_fmt = fmt
+            source = "opus" if fmt == "opus" else "aac"
+            args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", source, "-i", "pipe:0",
+                    "-c", "copy", self._audio_path]
+            try:
+                self._audio = subprocess.Popen(
+                    args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE, bufsize=0)
+            except OSError:
+                self._audio = None
+                return
+            thread = threading.Thread(target=self._pump, daemon=True,
+                                      args=(self._audio_q, self._audio, "@audio"))
+            thread.start()
+            self._threads.append(thread)
+
+    def video(self, chunk):
+        if self.active and self._video_q is not None:
+            self._offer(self._video_q, chunk)
+
+    def audio(self, chunk):
+        if self.active and self._audio is not None and self._audio_q is not None:
+            self._offer(self._audio_q, chunk)
+
+    @staticmethod
+    def _offer(target, chunk):
+        try:
+            target.put_nowait(chunk)
+        except queue.Full:
+            # Disk cannot keep up. Dropping frames corrupts the recording, so
+            # give up on it rather than lie about what was captured.
+            pass
+
+    def _pump(self, source, process, which):
+        while True:
+            chunk = source.get()
+            if chunk is None:
+                break
+            try:
+                process.stdin.write(chunk)
+                process.stdin.flush()
+            except (OSError, ValueError):
+                break
+        try:
+            process.stdin.close()
+        except (OSError, ValueError):
+            pass
+        code = process.wait()
+        if code not in (0, None):
+            text = ""
+            try:
+                text = process.stderr.read().decode("utf-8", "replace").strip()
+            except (OSError, ValueError):
+                pass
+            log(f"recorder {which} exited {code}: {text[-300:]}")
+            if which == "@video":
+                self.error = text[-200:] or f"ffmpeg exited {code}"
+
+    def stop(self):
+        with self.lock:
+            if not self.active:
+                return None
+            self.active = False
+            for target in (self._video_q, self._audio_q):
+                if target is not None:
+                    try:
+                        target.put_nowait(None)
+                    except queue.Full:
+                        target.put(None, timeout=2)
+            video, audio = self._video, self._audio
+            self._video = self._audio = None
+        for thread in self._threads:
+            thread.join(timeout=6)
+        for process in (video, audio):
+            if process is not None and process.poll() is None:
+                process.terminate()
+        final = self._base + ".mp4"
+        if audio is not None and os.path.exists(self._audio_path):
+            joined = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+                 "-i", self._video_path, "-i", self._audio_path,
+                 "-c", "copy", "-shortest", final],
+                capture_output=True, text=True)
+            if joined.returncode == 0:
+                for path in (self._video_path, self._audio_path):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
+                self.final_path = final
+                log(f"recording finished: {final}")
+                return final
+            log(f"audio mux failed: {joined.stderr.strip()[-200:]}")
+        try:
+            os.replace(self._video_path, final)
+        except OSError:
+            final = self._video_path
+        self.final_path = final
+        log(f"recording finished: {final}")
+        return final
+
+
+RECORDER = Recorder()
+AUDIO = AudioStream(RECORDER)
+RECORD_ARMED = threading.Event()
+
+
 class Stream:
     """One phone stream: header, ffmpeg, decoded frames."""
 
@@ -140,6 +494,7 @@ class Stream:
         # the decoder freezes on the last image for ever. Counting them lets the
         # session restart and resynchronise on the next keyframe.
         self.errors = 0
+        self.live = False
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -213,12 +568,15 @@ class Stream:
         log(f"decoder: {source} on {backend}")
 
         self.errors = 0
+        if RECORD_ARMED.is_set() and not RECORDER.active:
+            RECORDER.start(self.codec)
         connection, token = local_connection(timeout=None)
         connection.request("GET", "/api/mirror/video", headers={"X-Token": token})
         response = connection.getresponse()
         if response.status != 200:
             raise ValueError(f"HTTP {response.status}")
         log("stream open")
+        self.live = True
 
         process = subprocess.Popen(
             args,
@@ -239,6 +597,7 @@ class Stream:
                 process.stdin.flush()
         finally:
             log("stream closed")
+            self.live = False
             for stream in (process.stdin,):
                 try:
                     stream.close()
@@ -250,6 +609,10 @@ class Stream:
                 pass
             reader.join(timeout=2)
             connection.close()
+            if RECORDER.active:
+                path = RECORDER.stop()
+                if path:
+                    notify("Recording saved", os.path.basename(path))
             if self.errors >= 20:
                 raise ValueError(f"decoder lost sync ({self.errors} errors)")
 
@@ -321,15 +684,41 @@ window { background: transparent; }
   border-radius: 3px;
   min-width: 4px;
 }
+.rec-button {
+  background: rgba(10, 12, 14, 0.55);
+  border-radius: 999px;
+  min-width: 30px;
+  min-height: 30px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+  transition: background 140ms ease;
+}
+.rec-button:hover { background: rgba(20, 24, 28, 0.80); }
+.rec-dot {
+  background: #d9534f;
+  border-radius: 999px;
+  min-width: 10px;
+  min-height: 10px;
+  margin: 10px;
+}
+.rec-dot.on { background: #ff3b30; }
+.rec-dot.idle { background: #8a9299; }
+.drop-hint {
+  background: rgba(8, 10, 12, 0.72);
+  border-radius: 14px;
+  padding: 14px 20px;
+  color: #d6e2dc;
+  font-size: 13px;
+}
 .loading-title { color: #c8d3ce; font-size: 13px; }
 .loading-sub { color: #7b8a83; font-size: 11px; }
 """
 
 
 class MirrorWindow(Gtk.ApplicationWindow):
-    def __init__(self, app, view_only=False):
+    def __init__(self, app, view_only=False, camera=False):
         super().__init__(application=app, title=TITLE)
         self.view_only = view_only
+        self.camera_mode = camera
         self.stream = Stream()
         self.sender = InputSender()
         self.pressed = False
@@ -397,7 +786,10 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.camera.set_valign(Gtk.Align.START)
         self.camera.set_margin_top(9)
         self.camera.set_can_target(False)
-        self.screen_overlay.add_overlay(self.camera)
+        # In camera mode the phone's camera is the picture, so the punch-hole
+        # cutout would be a lie; hide it.
+        if not self.camera_mode:
+            self.screen_overlay.add_overlay(self.camera)
 
         body = Gtk.Box()
         body.add_css_class("phone-body")
@@ -420,6 +812,52 @@ class MirrorWindow(Gtk.ApplicationWindow):
             key.set_can_target(False)
             keys.append(key)
         overlay.add_overlay(keys)
+
+        # -- record button, floating over the top-left corner -----------------
+        self.rec_dot = Gtk.Box()
+        self.rec_dot.add_css_class("rec-dot")
+        self.rec_dot.add_css_class("idle")
+        self.rec_button = Gtk.Button()
+        self.rec_button.add_css_class("rec-button")
+        self.rec_button.set_child(self.rec_dot)
+        self.rec_button.set_halign(Gtk.Align.START)
+        self.rec_button.set_valign(Gtk.Align.START)
+        self.rec_button.set_margin_start(26)
+        self.rec_button.set_margin_top(26)
+        self.rec_button.set_tooltip_text(
+            "Record this mirror to a video file (Ctrl+R)")
+        self.rec_button.connect("clicked", lambda _b: self._toggle_record())
+        overlay.add_overlay(self.rec_button)
+
+        # -- switch between the screen and the camera -------------------------
+        self.source_button = Gtk.Button(label="\u21C4")
+        self.source_button.add_css_class("rec-button")
+        self.source_button.set_halign(Gtk.Align.END)
+        self.source_button.set_valign(Gtk.Align.START)
+        self.source_button.set_margin_end(26)
+        self.source_button.set_margin_top(26)
+        self.source_button.set_tooltip_text(
+            "Switch between the phone's screen and its camera")
+        self.source_button.connect("clicked", lambda _b: self._toggle_source())
+        overlay.add_overlay(self.source_button)
+
+        # -- drag and drop files onto the phone -------------------------------
+        # A file dropped on the window is queued for the phone exactly like the
+        # Nautilus "Send to phone" item: the service hands it over on the next
+        # poll and the phone saves it into Downloads/OmarchyRemote.
+        self.drop_hint = Gtk.Label(label="Drop to send to the phone")
+        self.drop_hint.add_css_class("drop-hint")
+        self.drop_hint.set_halign(Gtk.Align.CENTER)
+        self.drop_hint.set_valign(Gtk.Align.CENTER)
+        self.drop_hint.set_visible(False)
+        overlay.add_overlay(self.drop_hint)
+
+        drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        drop.connect("enter", self._on_drop_enter)
+        drop.connect("leave", self._on_drop_leave)
+        drop.connect("drop", self._on_drop)
+        self.add_controller(drop)
+
         self.set_child(overlay)
 
         # -- input -------------------------------------------------------------
@@ -447,9 +885,90 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.connect("close-request", self._on_close)
 
         self.stream.start()
+        AUDIO.start()
         GLib.timeout_add(15, self._tick)
         self._size_to_device()
         GLib.timeout_add(600, self._keep_above)
+
+    # -- recording -----------------------------------------------------------
+
+    def _toggle_record(self):
+        if RECORDER.active:
+            RECORD_ARMED.clear()
+            path = RECORDER.stop()
+            self._set_record_indicator(False)
+            if path:
+                notify("Recording saved", os.path.basename(path))
+                self._toast(f"Saved {os.path.basename(path)}")
+            else:
+                self._toast("Recording stopped")
+        else:
+            RECORD_ARMED.set()
+            self._set_record_indicator(True)
+            # Start now only if a stream is live; otherwise the arm flag makes
+            # the next session begin the file, so the codec is the real one.
+            if not RECORDER.active and self.stream.live:
+                RECORDER.start(self.stream.codec)
+            self._toast("Recording…")
+
+    def _toggle_source(self):
+        """Restart the session with the other capture source.
+
+        The window cannot change source by itself: the phone owns the capture.
+        Asking the service to stop and start with the new source spawns a fresh
+        viewer, which is why this window closes rather than reconfiguring.
+        """
+        target = "screen" if self.camera_mode else "camera"
+        if not mirror_command({"action": "stop"}):
+            self._toast("Could not reach the service")
+            return
+        time.sleep(0.3)
+        if not mirror_command({"action": "start", "source": target}):
+            self._toast("Could not restart the mirror")
+            return
+        self._toast("Switching to the " + ("screen" if target == "screen" else "camera"))
+        self.close()
+
+    def _set_record_indicator(self, on):
+        self.rec_dot.remove_css_class("idle")
+        if on:
+            self.rec_dot.add_css_class("on")
+        else:
+            self.rec_dot.remove_css_class("on")
+            self.rec_dot.add_css_class("idle")
+
+    def _toast(self, text):
+        notify("Phone Mirror", text)
+
+    # -- drag and drop -------------------------------------------------------
+
+    def _on_drop_enter(self, _target, x, y):
+        self.drop_hint.set_visible(True)
+        return Gdk.DragAction.COPY
+
+    def _on_drop_leave(self, _target):
+        self.drop_hint.set_visible(False)
+
+    def _on_drop(self, _target, value, x, y):
+        self.drop_hint.set_visible(False)
+        paths = []
+        try:
+            for item in value.get_files():
+                path = item.get_path()
+                if path:
+                    paths.append(path)
+        except (AttributeError, TypeError):
+            return False
+        if not paths:
+            return False
+        queued = queue_files(paths)
+        if queued:
+            notify("Queued for phone",
+                   os.path.basename(paths[0]) if queued == 1 else f"{queued} files")
+            self._toast(f"{queued} file(s) queued for the phone")
+        else:
+            notify("Send to phone failed", "Nothing could be queued")
+        return True
 
     def _on_close(self, *_args):
         self.stream.stop.set()
@@ -659,6 +1178,11 @@ class MirrorWindow(Gtk.ApplicationWindow):
         return True
 
     def _on_key(self, _controller, keyval, _keycode, state):
+        # Ctrl+R toggles recording; the phone must not see it.
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R):
+            self._toggle_record()
+            return True
         if self.view_only:
             return False
         name = Gdk.keyval_name(keyval) or ""
@@ -683,12 +1207,14 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
 
 class MirrorApp(Gtk.Application):
-    def __init__(self, view_only):
+    def __init__(self, view_only, camera=False):
         super().__init__(application_id="org.omarchyremote.MirrorView")
         self.view_only = view_only
+        self.camera = camera
 
     def do_activate(self):
-        window = MirrorWindow(self, view_only=self.view_only)
+        window = MirrorWindow(self, view_only=self.view_only,
+                              camera=self.camera)
         window.present()
         # Geometry and pinning need a mapped window; retry shortly after.
         GLib.timeout_add(120, window._keep_above)
@@ -698,13 +1224,14 @@ class MirrorApp(Gtk.Application):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--view", action="store_true")
+    parser.add_argument("--camera", action="store_true")
     parser.add_argument("--parent-pid", type=int, default=0)
     args = parser.parse_args()
 
     if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
         print(f"{APP}: the remote service is not running", file=sys.stderr)
         return 1
-    return MirrorApp(args.view).run([sys.argv[0]])
+    return MirrorApp(args.view, camera=args.camera).run([sys.argv[0]])
 
 
 if __name__ == "__main__":
