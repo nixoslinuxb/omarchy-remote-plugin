@@ -729,6 +729,28 @@ window { background: transparent; }
 }
 .rec-dot.on { background: #ff3b30; }
 .rec-dot.idle { background: #8a9299; }
+.source-group {
+  background: rgba(10, 12, 14, 0.55);
+  border-radius: 999px;
+  padding: 3px;
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+}
+.source-button {
+  background: transparent;
+  border: none;
+  border-radius: 999px;
+  min-width: 34px;
+  min-height: 30px;
+  padding: 0 10px;
+  color: #b9c6c0;
+  font-size: 13px;
+}
+.source-button:hover { background: rgba(255, 255, 255, 0.10); }
+.source-button.active {
+  background: rgba(158, 206, 106, 0.22);
+  color: #e6f2ea;
+  box-shadow: inset 0 0 0 1px rgba(158, 206, 106, 0.55);
+}
 .drop-hint {
   background: rgba(8, 10, 12, 0.72);
   border-radius: 14px;
@@ -856,17 +878,30 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.rec_button.connect("clicked", lambda _b: self._toggle_record())
         overlay.add_overlay(self.rec_button)
 
-        # -- switch between the screen and the camera -------------------------
-        self.source_button = Gtk.Button(label="\u21C4")
-        self.source_button.add_css_class("rec-button")
-        self.source_button.set_halign(Gtk.Align.END)
-        self.source_button.set_valign(Gtk.Align.START)
-        self.source_button.set_margin_end(26)
-        self.source_button.set_margin_top(26)
-        self.source_button.set_tooltip_text(
-            "Switch between the phone's screen and its camera")
-        self.source_button.connect("clicked", lambda _b: self._toggle_source())
-        overlay.add_overlay(self.source_button)
+        # -- source: one button per source, the live one highlighted ----------
+        # A single toggle left it unclear where a press would take you, and
+        # coming back to the screen asks Android for capture consent again.
+        group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        group.add_css_class("source-group")
+        group.set_halign(Gtk.Align.END)
+        group.set_valign(Gtk.Align.START)
+        group.set_margin_end(26)
+        group.set_margin_top(26)
+
+        self.screen_button = Gtk.Button(label="Screen")
+        self.screen_button.add_css_class("source-button")
+        self.screen_button.set_tooltip_text("Mirror the phone's screen")
+        self.screen_button.connect("clicked", lambda _b: self._select_source("screen"))
+
+        self.camera_button = Gtk.Button(label="Camera")
+        self.camera_button.add_css_class("source-button")
+        self.camera_button.set_tooltip_text("Mirror the phone's camera")
+        self.camera_button.connect("clicked", lambda _b: self._select_source("camera"))
+
+        group.append(self.screen_button)
+        group.append(self.camera_button)
+        overlay.add_overlay(group)
+        self._mark_source()
 
         # -- drag and drop files onto the phone -------------------------------
         # A file dropped on the window is queued for the phone exactly like the
@@ -946,16 +981,21 @@ class MirrorWindow(Gtk.ApplicationWindow):
                 RECORDER.audio_format(AUDIO.fmt)
             self._toast("Recording…")
 
-    def _toggle_source(self):
-        """Ask the service to restart the mirror against the other source.
+    def _mark_source(self):
+        """Highlight the source that is actually on screen."""
+        current = "camera" if self.camera_mode else "screen"
+        for name, button in (("screen", self.screen_button),
+                            ("camera", self.camera_button)):
+            if name == current:
+                button.add_css_class("active")
+            else:
+                button.remove_css_class("active")
 
-        One request, not stop-then-start: the service owns this process's
-        lifetime, so a stop sent from here terminates the window before it can
-        ask for the new source — which is exactly why pressing the button looked
-        like a crash. The work happens off the UI thread; the service then
-        spawns a fresh viewer and this one goes away.
-        """
-        target = "screen" if self.camera_mode else "camera"
+    def _select_source(self, target):
+        """Ask for one specific source; the live one does nothing."""
+        current = "camera" if self.camera_mode else "screen"
+        if target == current:
+            return
         self._toast("Switching to the " + target)
 
         def run():
