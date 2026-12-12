@@ -235,6 +235,9 @@ class AudioStream:
         self.stop = threading.Event()
         self.epoch = None
         self.playing = False
+        # Remembered so a recording started mid-session can pick up the track
+        # that is already playing.
+        self.fmt = None
 
     def start(self):
         threading.Thread(target=self._run, daemon=True).start()
@@ -287,6 +290,7 @@ class AudioStream:
             process.terminate()
             raise ValueError(f"HTTP {response.status}")
 
+        self.fmt = fmt
         self.playing = True
         self.recorder.audio_format(fmt)
         try:
@@ -476,6 +480,20 @@ class Recorder:
         except OSError:
             final = self._video_path
         self.final_path = final
+        # An eager ffmpeg with no data leaves nothing behind; saying "saved"
+        # then is worse than staying quiet.
+        try:
+            if os.path.getsize(final) < 1024:
+                log(f"recording produced no data: {final}")
+                try:
+                    os.unlink(final)
+                except OSError:
+                    pass
+                self.error = "nothing was captured"
+                return None
+        except OSError:
+            self.error = "recording file missing"
+            return None
         log(f"recording finished: {final}")
         return final
 
@@ -597,6 +615,11 @@ class Stream:
                 chunk = response.read(65536)
                 if not chunk:
                     break
+                # The recorder wants the same elementary stream ffmpeg is
+                # decoding here: copying it is the only way `-c copy` can
+                # produce a valid file without re-encoding.
+                if RECORDER.active:
+                    RECORDER.video(chunk)
                 process.stdin.write(chunk)
                 process.stdin.flush()
         finally:
@@ -907,7 +930,9 @@ class MirrorWindow(Gtk.ApplicationWindow):
                 notify("Recording saved", os.path.basename(path))
                 self._toast(f"Saved {os.path.basename(path)}")
             else:
-                self._toast("Recording stopped")
+                reason = RECORDER.error or "nothing was captured"
+                notify("Recording failed", reason)
+                self._toast(f"Recording failed: {reason}")
         else:
             RECORD_ARMED.set()
             self._set_record_indicator(True)
@@ -915,25 +940,30 @@ class MirrorWindow(Gtk.ApplicationWindow):
             # the next session begin the file, so the codec is the real one.
             if not RECORDER.active and self.stream.live:
                 RECORDER.start(self.stream.codec)
+            # Audio may already be playing; open its recorder now instead of
+            # waiting for the next reconnect.
+            if RECORDER.active and AUDIO.playing and AUDIO.fmt:
+                RECORDER.audio_format(AUDIO.fmt)
             self._toast("Recording…")
 
     def _toggle_source(self):
-        """Restart the session with the other capture source.
+        """Ask the service to restart the mirror against the other source.
 
-        The window cannot change source by itself: the phone owns the capture.
-        Asking the service to stop and start with the new source spawns a fresh
-        viewer, which is why this window closes rather than reconfiguring.
+        One request, not stop-then-start: the service owns this process's
+        lifetime, so a stop sent from here terminates the window before it can
+        ask for the new source — which is exactly why pressing the button looked
+        like a crash. The work happens off the UI thread; the service then
+        spawns a fresh viewer and this one goes away.
         """
         target = "screen" if self.camera_mode else "camera"
-        if not mirror_command({"action": "stop"}):
-            self._toast("Could not reach the service")
-            return
-        time.sleep(0.3)
-        if not mirror_command({"action": "start", "source": target}):
-            self._toast("Could not restart the mirror")
-            return
-        self._toast("Switching to the " + ("screen" if target == "screen" else "camera"))
-        self.close()
+        self._toast("Switching to the " + target)
+
+        def run():
+            mirror_command({"action": "source", "source": target})
+
+        threading.Thread(target=run, daemon=True).start()
+        # Give the request a moment to leave before the service replaces us.
+        GLib.timeout_add(400, lambda: (self.close(), False)[1])
 
     def _set_record_indicator(self, on):
         self.rec_dot.remove_css_class("idle")
@@ -1133,9 +1163,11 @@ class MirrorWindow(Gtk.ApplicationWindow):
                     self.shown_first_frame = True
                     self.stack.set_visible_child_name("picture")
         if out_w > 0 and out_h > 0 and (out_w, out_h) != self.device_size:
-            # The phone's real proportions, not a guess.
+            # The decoded frame's proportions, not the source's: the window and
+            # the picture must agree or the image sits in the corner.
             self.device_size = (out_w, out_h)
             self._size_to_device()
+            self.picture.queue_resize()
         return True
 
     # -- input ------------------------------------------------------------

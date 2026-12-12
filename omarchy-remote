@@ -1179,7 +1179,8 @@ class MirrorSession:
             self.drain("input")
             self.requested = True
             self.streaming = False
-            self.info = {}
+            # Keep whatever the (separate) audio connection already reported.
+            self.info = {k: v for k, v in self.info.items() if k.startswith("audio")}
             self.stats = {"since": int(time.time()), "generation": self.generation}
             command = [sys.executable, MIRROR_VIEW_BIN,
                        "--parent-pid", str(os.getpid())]
@@ -1203,6 +1204,35 @@ class MirrorSession:
                 self.requested = False
                 return False
             return True
+
+    def switch_source(self, source, view_only=None):
+        """Restart the viewer against another capture source, in one step.
+
+        Asking for stop and then start from inside the viewer raced its own
+        termination: the service killed the process that was still trying to
+        send the next request. Changing the source here keeps that ordering on
+        the side that owns the lifetime.
+        """
+        with self.lock:
+            self.source = "camera" if source == "camera" else "screen"
+            self.generation += 1
+            self.streaming = False
+            viewer, self.viewer = self.viewer, None
+            if view_only is not None:
+                self.view_only = bool(view_only)
+        if viewer is not None and viewer.poll() is None:
+            try:
+                viewer.terminate()
+            except OSError:
+                pass
+            try:
+                viewer.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        # `start` refuses while `requested` is still set, so clear it here.
+        with self.lock:
+            self.requested = False
+        return self.start(view_only=self.view_only, source=self.source)
 
     def stop(self, quiet=False):
         with self.lock:
@@ -1266,19 +1296,33 @@ class MirrorSession:
             return
         self.input.put(json.dumps(payload, separators=(",", ":")) + "\n")
 
-    def adopt_info(self, info):
-        """Record the incoming stream's frame size, restarting the viewer if it
-        is a different geometry than the one being decoded."""
+    def adopt_video_info(self, info):
+        """The video header: geometry, frame rate and codec.
+
+        Merged, never assigned: the audio header arrives on its own connection
+        and must survive this one. Assigning replaced the whole dict, which
+        erased the audio fields and left the viewer unable to play or record
+        sound.
+        """
         old = (self.info.get("w"), self.info.get("h"))
         new = (info.get("w"), info.get("h"))
-        old_audio = (self.info.get("audio"), self.info.get("audioRate"))
-        new_audio = (info.get("audio"), info.get("audioRate"))
-        self.info = info
+        for key in ("w", "h", "fps", "codec", "camera"):
+            if key in info:
+                self.info[key] = info[key]
         if old != new:
             self.video_epoch += 1
             # Anything still queued belongs to the old geometry.
             self.drain("video")
-        if old_audio != new_audio:
+
+    def adopt_audio_info(self, info):
+        """The audio header: codec, sample rate and channel count."""
+        old = (self.info.get("audio"), self.info.get("audioRate"),
+               self.info.get("audioChannels"))
+        new = (info.get("audio"), info.get("audioRate"), info.get("audioChannels"))
+        for key in ("audio", "audioRate", "audioChannels"):
+            if key in info:
+                self.info[key] = info[key]
+        if old != new:
             self.audio_epoch += 1
             self.drain("audio")
 
@@ -1662,7 +1706,7 @@ class Handler(BaseHTTPRequestHandler):
                             info = json.loads(chunk[:newline] or b"{}")
                         except ValueError:
                             info = {}
-                        MIRROR.adopt_info(info)
+                        MIRROR.adopt_video_info(info)
                         got_header = True
                         chunk = chunk[newline + 1:]
                     else:
@@ -1707,11 +1751,11 @@ class Handler(BaseHTTPRequestHandler):
                             info = json.loads(chunk[:newline] or b"{}")
                         except ValueError:
                             info = {}
-                        # Only the audio fields; the video header owns w/h.
-                        MIRROR.adopt_info({**MIRROR.info,
-                                           "audio": info.get("audio") or "aac",
-                                           "audioRate": int(info.get("rate") or 48000),
-                                           "audioChannels": int(info.get("channels") or 2)})
+                        MIRROR.adopt_audio_info({
+                            "audio": info.get("audio") or "aac",
+                            "audioRate": int(info.get("rate") or 48000),
+                            "audioChannels": int(info.get("channels") or 2),
+                        })
                         got_header = True
                         chunk = chunk[newline + 1:]
                     else:
@@ -2022,6 +2066,11 @@ class Handler(BaseHTTPRequestHandler):
                                   bitrate=body.get("bitrate"),
                                   scale=body.get("scale"))
                 return self._send(200 if ok else 500, {"ok": ok, "mirror": MIRROR.state()})
+            if action == "source":
+                ok = MIRROR.switch_source(str(body.get("source") or "screen"),
+                                          view_only=body.get("viewOnly"))
+                return self._send(200 if ok else 500,
+                                  {"ok": ok, "mirror": MIRROR.state()})
             if action == "stop":
                 MIRROR.stop()
                 return self._send(200, {"ok": True, "mirror": MIRROR.state()})
