@@ -70,7 +70,7 @@ BarWidget {
   function pickClipboardDevice(id) {
     clipboardDevice = String(id)
     clipboardPickerOpen = false
-    sendClipboard()
+    deliverClipboard()
   }
   readonly property string qrPath: service.qr || ""
   // Hide the pairing code while a phone is actually attached.
@@ -123,9 +123,20 @@ BarWidget {
     // on the first paste: reusing a remembered target silently sent earlier
     // pastes to a phone the user was no longer looking at.
     if (devices.length > 1) {
+      // The list lives in the popup, so it has to be on screen: a keybind or a
+      // script can call paste with the panel closed.
+      if (!popupOpen) open()
       clipboardPickerOpen = !clipboardPickerOpen
       return
     }
+    deliverClipboard()
+  }
+
+  // The actual hand-off, once the target is settled. Kept apart from
+  // sendClipboard() so picking a phone from the list sends straight away
+  // instead of opening the list again.
+  function deliverClipboard() {
+    if (clipboardTarget() === "") return
     clipboardSent = false
     clipper.running = true
   }
@@ -167,6 +178,8 @@ BarWidget {
     function showQr(): void { root.showQr = true; root.open() }
     function hideQr(): void { root.showQr = false }
     function paste(): void { root.sendClipboard() }
+    // Hand the clipboard to one phone by id/name, for a keybind or a script.
+    function pasteTo(id: string): void { root.clipboardDevice = String(id); root.deliverClipboard() }
     function status(): string {
       return JSON.stringify({ running: root.running, connected: root.connected,
                               url: root.service.url || "", qr: root.qrPath,
