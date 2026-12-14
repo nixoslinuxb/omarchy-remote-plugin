@@ -127,6 +127,51 @@ def service_running():
         return False
 
 
+def runtime_dir():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", "omarchy-remote")
+
+
+def paired_devices():
+    """Phones the service knows about, newest first by name.
+
+    Read straight from the runtime files: the extension runs inside Nautilus and
+    should not shell out to the service just to draw a menu.
+    """
+    import json
+
+    runtime = runtime_dir()
+    try:
+        with open(os.path.join(runtime, "devices.json"), encoding="utf-8") as handle:
+            devices = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    online = {}
+    try:
+        with open(os.path.join(runtime, "presence.json"), encoding="utf-8") as handle:
+            presence = json.load(handle)
+        for device_id, entry in (presence.get("devices") or {}).items():
+            online[device_id] = bool(entry.get("online"))
+    except (OSError, ValueError, AttributeError):
+        pass
+
+    out = []
+    for device_id, entry in (devices or {}).items():
+        if device_id == "local":          # this computer's own bar client
+            continue
+        out.append({
+            "id": device_id,
+            "name": (entry or {}).get("name") or "Phone",
+            "online": online.get(device_id, False),
+        })
+    out.sort(key=lambda item: item["name"].lower())
+    return out
+
+
+def device_outbox(device_id):
+    """outbox/<device>: one queue per phone, so files are never mixed up."""
+    return os.path.join(outbox_dir(), device_id)
+
+
 class SendToPhone(GObject.GObject, Nautilus.MenuProvider):
     def _paths(self, files):
         paths = []
@@ -148,16 +193,46 @@ class SendToPhone(GObject.GObject, Nautilus.MenuProvider):
             return []
 
         label = "Send to phone" if len(paths) == 1 else f"Send {len(paths)} files to phone"
+        devices = paired_devices()
+
+        # No phone paired yet: keep the item, but say so instead of doing nothing.
+        if not devices:
+            item = Nautilus.MenuItem(
+                name="OmarchyRemote::send-to-phone",
+                label=label,
+                icon="send-to",
+            )
+            item.set_property("sensitive", False)
+            item.set_property("tooltip", "Start the phone remote and scan its QR code first")
+            return [item]
+
         item = Nautilus.MenuItem(
             name="OmarchyRemote::send-to-phone",
             label=label,
             icon="send-to",
         )
-        item.connect("activate", self._on_activate, paths)
+
+        # One phone is unambiguous: act on the click. Several phones get a
+        # submenu so the destination is explicit.
+        if len(devices) == 1:
+            item.connect("activate", self._on_activate, paths, devices[0]["id"])
+            return [item]
+
+        submenu = Nautilus.Menu()
+        for device in devices:
+            entry = Nautilus.MenuItem(
+                name="OmarchyRemote::send-to-" + device["id"],
+                label=device["name"] + ("" if device["online"] else "  (offline)"),
+                icon="send-to",
+            )
+            entry.set_property("sensitive", device["online"])
+            entry.connect("activate", self._on_activate, paths, device["id"])
+            submenu.append_item(entry)
+        item.set_submenu(submenu)
         return [item]
 
-    def _on_activate(self, _menu, paths):
-        directory = outbox_dir()
+    def _on_activate(self, _menu, paths, device_id):
+        directory = device_outbox(device_id)
         try:
             os.makedirs(directory, mode=0o700, exist_ok=True)
             # Queued files can contain private documents. Make the directories
@@ -203,10 +278,12 @@ class SendToPhone(GObject.GObject, Nautilus.MenuProvider):
         if queued == 0:
             notify("Send to phone failed", "No file could be queued.")
             return
+        name = next((d["name"] for d in paired_devices() if d["id"] == device_id),
+                    "phone")
         if queued == 1:
-            notify("Queued for phone", os.path.basename(paths[0]))
+            notify("Queued for " + name, os.path.basename(paths[0]))
         else:
-            notify("Queued for phone", f"{queued} files")
+            notify("Queued for " + name, f"{queued} files")
         if service_running():
             return
         # Nudge the service awake so the phone can pick the file up.

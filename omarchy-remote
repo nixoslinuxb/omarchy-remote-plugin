@@ -135,7 +135,7 @@ def make_cert():
 def make_qr(url, fingerprint_value):
     if not shutil.which("qrencode"):
         return None
-    payload = f"{url}#t={Config.token}&f={fingerprint_value}"
+    payload = f"{url}#p={Config.pairing_key}&f={fingerprint_value}"
     # The payload carries the pairing token. Pass it on stdin: an argument is
     # visible to every local user through /proc/<pid>/cmdline, even though the
     # helper only lives for a moment.
@@ -556,10 +556,24 @@ def _pointer_bin():
 POINTER_BIN = _pointer_bin()
 
 UPLOAD_DIR_NAME = "omarchy-remote"
-OUTBOX_DIR = os.path.join(os.environ.get("XDG_STATE_HOME",
-                                         os.path.expanduser("~/.local/state")),
-                          "omarchy-remote", "outbox")
-CLIPBOARD_OUT = os.path.join(RUNTIME, "clipboard-out.txt")
+# One outbox per pairing, so a file queued for one phone is never listed to
+# another. OUTBOX_ROOT keeps the old directory as its parent.
+OUTBOX_ROOT = os.path.join(os.environ.get("XDG_STATE_HOME",
+                                          os.path.expanduser("~/.local/state")),
+                           "omarchy-remote", "outbox")
+OUTBOX_DIR = OUTBOX_ROOT  # kept for the migration path and old call sites
+CLIPBOARD_ROOT = os.path.join(RUNTIME, "clipboard-out")
+CLIPBOARD_OUT = os.path.join(RUNTIME, "clipboard-out.txt")  # legacy single file
+
+
+def device_outbox(device_id):
+    path = os.path.join(OUTBOX_ROOT, device_id)
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def device_clipboard(device_id):
+    return os.path.join(CLIPBOARD_ROOT, device_id + ".txt")
 
 
 def safe_filename(name, fallback="file"):
@@ -597,12 +611,248 @@ NOTIFICATIONS_FILE = os.path.join(RUNTIME, "notifications.json")
 # The bar plugin reads this file and draws the cards itself, so the reply box can
 # live inside the notification instead of a separate window.
 NOTIFICATIONS_LIVE = os.path.join(RUNTIME, "notifications-live.json")
-NOTIFY_ACTIONS_FILE = os.path.join(RUNTIME, "notify-actions.json")
 MUTE_FILE = os.path.join(RUNTIME, "notifications-muted")
 DISCONNECT_FILE = os.path.join(RUNTIME, "disconnected")
 # The HTTP server is threaded: the phone's periodic push and the bar's reply can
 # rewrite these files at the same time.
 NOTIFY_LOCK = threading.RLock()
+
+# --- paired devices -------------------------------------------------------
+#
+# The QR code carries a *pairing key*, not the API token. A phone trades that key
+# for a token of its own at /api/pair, and its token is what every later request
+# uses. That is what makes "which phone" a real identity instead of a shared
+# secret: one paired phone cannot read or answer another's clipboard, files, or
+# notifications.
+DEVICES_FILE = os.path.join(RUNTIME, "devices.json")
+PAIRING_FILE = os.path.join(RUNTIME, "pairing")
+# The bar is a local client and needs a token too. It is a device so it goes
+# through the same authentication, but it is not a phone: it never appears in the
+# device lists.
+LOCAL_DEVICE = "local"
+DEVICES_LOCK = threading.RLock()
+# How long a device counts as online after its last request.
+DEVICE_ONLINE_SECONDS = 8
+# Pairing attempts per address, so the key cannot be brute-forced from the LAN.
+PAIR_ATTEMPTS = {}
+PAIR_MAX_ATTEMPTS = 12
+PAIR_WINDOW = 300
+
+
+def safe_device_id(value):
+    """A device id is used as a directory name, so keep it boring."""
+    value = re.sub(r"[^A-Za-z0-9_-]", "", str(value or ""))
+    return value[:64] or "device"
+
+
+def read_devices():
+    try:
+        with open(DEVICES_FILE, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def write_devices(devices):
+    tmp = DEVICES_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(devices, handle)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, DEVICES_FILE)
+
+
+def register_device(device_id, name):
+    """Create (or refresh) one device and return its token."""
+    device_id = safe_device_id(device_id)
+    name = (name or "Phone").strip()[:60] or "Phone"
+    with DEVICES_LOCK:
+        devices = read_devices()
+        entry = devices.get(device_id) or {}
+        token = entry.get("token") or secrets.token_urlsafe(32)
+        devices[device_id] = {
+            "name": name,
+            "token": token,
+            "created": entry.get("created") or int(time.time()),
+            "lastSeen": int(time.time()),
+        }
+        write_devices(devices)
+    return token
+
+
+def device_by_token(token):
+    if not token:
+        return None, None
+    encoded = token.encode("utf-8", "ignore")
+    with DEVICES_LOCK:
+        for device_id, entry in read_devices().items():
+            stored = (entry.get("token") or "").encode("utf-8", "ignore")
+            if stored and len(stored) == len(encoded) and secrets.compare_digest(stored, encoded):
+                return device_id, entry
+    return None, None
+
+
+def touch_device(device_id):
+    with DEVICES_LOCK:
+        devices = read_devices()
+        entry = devices.get(device_id)
+        if entry is None:
+            return
+        entry["lastSeen"] = int(time.time())
+        write_devices(devices)
+
+
+def online_devices():
+    now = int(time.time())
+    out = []
+    for device_id, entry in read_devices().items():
+        if device_id == LOCAL_DEVICE:
+            continue
+        out.append({
+            "id": device_id,
+            "name": entry.get("name") or "Phone",
+            "online": now - int(entry.get("lastSeen") or 0) <= DEVICE_ONLINE_SECONDS,
+        })
+    out.sort(key=lambda item: item["name"].lower())
+    return out
+
+
+def notifications_dir():
+    path = os.path.join(RUNTIME, "notifications")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def actions_dir():
+    path = os.path.join(RUNTIME, "notify-actions")
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    return path
+
+
+def device_notifications_file(device_id):
+    return os.path.join(notifications_dir(), safe_device_id(device_id) + ".json")
+
+
+def device_actions_file(device_id):
+    return os.path.join(actions_dir(), safe_device_id(device_id) + ".json")
+
+
+def read_device_notifications(device_id):
+    try:
+        with open(device_notifications_file(device_id), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def rebuild_merged_notifications():
+    """Concatenate every device's cards for the bar to draw.
+
+    The bar shows one deck; each card carries the device it came from so a reply
+    can be routed back to the phone that owns it.
+    """
+    names = {d["id"]: d["name"] for d in online_devices()} | {
+        did: (entry.get("name") or "Phone") for did, entry in read_devices().items()
+    }
+    merged = []
+    for device_id in sorted(read_devices().keys()):
+        for item in read_device_notifications(device_id):
+            entry = dict(item)
+            entry["device"] = device_id
+            entry["deviceName"] = names.get(device_id, "Phone")
+            merged.append(entry)
+    merged.sort(key=lambda item: item.get("time") or 0)
+    merged = merged[-50:]
+    for target in (NOTIFICATIONS_FILE, NOTIFICATIONS_LIVE):
+        tmp = target + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(merged, handle)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, target)
+    return merged
+
+
+def write_device_notifications(device_id, items):
+    with NOTIFY_LOCK:
+        path = device_notifications_file(device_id)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(items[:50], handle)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+        return rebuild_merged_notifications()
+
+
+def read_notifications():
+    """Every device's cards, merged (used by /api/state and the bar)."""
+    if os.path.isdir(notifications_dir()):
+        return rebuild_merged_notifications()
+    try:
+        with open(NOTIFICATIONS_FILE, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError):
+        return []
+
+
+def notification_owner(key):
+    """Which device pushed the card with this key, or None."""
+    for device_id in read_devices().keys():
+        for item in read_device_notifications(device_id):
+            if item.get("key") == key:
+                return device_id
+    return None
+
+
+def push_action(action, device_id):
+    with NOTIFY_LOCK:
+        path = device_actions_file(device_id)
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                actions = json.load(handle)
+            if not isinstance(actions, list):
+                actions = []
+        except (OSError, ValueError):
+            actions = []
+        actions.append(action)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as handle:
+            json.dump(actions[:50], handle)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+
+
+def read_actions(device_id):
+    try:
+        with open(device_actions_file(device_id), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def clear_actions(device_id=None):
+    with NOTIFY_LOCK:
+        targets = ([device_actions_file(device_id)] if device_id
+                   else [os.path.join(actions_dir(), name)
+                         for name in (os.listdir(actions_dir())
+                                      if os.path.isdir(actions_dir()) else [])])
+        for path in targets:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+
+
+def pop_actions(device_id):
+    """Return this device's queued actions and remove them atomically."""
+    with NOTIFY_LOCK:
+        actions = read_actions(device_id)
+        try:
+            os.unlink(device_actions_file(device_id))
+        except FileNotFoundError:
+            pass
+        return actions
 
 
 def pid_matches(pid, needle):
@@ -947,100 +1197,40 @@ def notifications_muted():
     return os.path.exists(MUTE_FILE)
 
 
-def read_notifications():
-    try:
-        with open(NOTIFICATIONS_FILE, "r", encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
-        return []
-
-
-def write_notifications(items):
-    with NOTIFY_LOCK:
-        for target in (NOTIFICATIONS_FILE, NOTIFICATIONS_LIVE):
-            tmp = target + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as handle:
-                json.dump(items[:50], handle)
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, target)
-
-
-def push_action(action):
-    with NOTIFY_LOCK:
-        try:
-            actions = read_actions()
-        except Exception:
-            actions = []
-        actions.append(action)
-        tmp = NOTIFY_ACTIONS_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as handle:
-            json.dump(actions[:50], handle)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, NOTIFY_ACTIONS_FILE)
-
-
-# The keys already announced. Messengers reuse one notification key per
-# conversation and only rewrite its text, so the marker has to include the
-# content — the key alone would announce the first message and swallow the rest.
-def read_actions():
-    try:
-        with open(NOTIFY_ACTIONS_FILE, "r", encoding="utf-8") as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
-        return []
-
-
-def clear_actions():
-    with NOTIFY_LOCK:
-        try:
-            os.unlink(NOTIFY_ACTIONS_FILE)
-        except FileNotFoundError:
-            pass
-
-
-def pop_actions():
-    """Return queued actions and remove them atomically for this caller."""
-    with NOTIFY_LOCK:
-        actions = read_actions()
-        try:
-            os.unlink(NOTIFY_ACTIONS_FILE)
-        except FileNotFoundError:
-            pass
-        return actions
-
-
-def clipboard_out_state():
+def clipboard_out_state(device_id):
     """The bar writes this file when its paste icon is pressed."""
+    path = device_clipboard(device_id)
     try:
-        stat = os.stat(CLIPBOARD_OUT)
-        with open(CLIPBOARD_OUT, "r", encoding="utf-8", errors="replace") as handle:
+        stat = os.stat(path)
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
             text = handle.read(1_000_000)
         return {"id": stat.st_mtime_ns, "text": text}
     except OSError:
         return {"id": 0, "text": ""}
 
 
-def outbox_items():
+def outbox_items(device_id):
     items = []
+    directory = device_outbox(device_id)
     try:
-        names = sorted(os.listdir(OUTBOX_DIR))
+        names = sorted(os.listdir(directory))
     except OSError:
         return items
     for name in names:
-        path = os.path.join(OUTBOX_DIR, name)
+        path = os.path.join(directory, name)
         if os.path.islink(path) or not os.path.isfile(path) or name.startswith("."):
             continue
         try:
-            stat = os.stat(path)
+            size = os.stat(path).st_size
         except OSError:
             continue
-        items.append({"id": name, "name": name, "size": stat.st_size})
+        items.append({"id": name, "name": name, "size": size})
     return items
 
 
-def outbox_path(item_id):
+def outbox_path(device_id, item_id):
     name = safe_filename(item_id)
-    path = os.path.join(OUTBOX_DIR, name)
+    path = os.path.join(device_outbox(device_id), name)
     return path if os.path.isfile(path) and not os.path.islink(path) else None
 
 
@@ -1065,7 +1255,11 @@ def set_volume(action, value=None):
 # --------------------------------------------------------------------------
 
 class Config:
+    # Kept for the single-device legacy path (nothing issues it any more) and so
+    # an old client gets a clean 401 instead of a crash.
     token = ""
+    # What the QR code carries; each phone trades it for its own token.
+    pairing_key = ""
     fingerprint = ""
     bind = ""
     port = DEFAULT_PORT
@@ -1372,8 +1566,18 @@ def mirror_reaper():
 def presence_writer():
     path = os.path.join(RUNTIME, "presence.json")
     while True:
+        now = int(time.time())
+        devices = {}
+        for device_id, entry in read_devices().items():
+            if device_id == LOCAL_DEVICE:
+                continue
+            last = int(entry.get("lastSeen") or 0)
+            devices[device_id] = {"name": entry.get("name") or "Phone",
+                                  "lastClient": last,
+                                  "online": now - last <= DEVICE_ONLINE_SECONDS}
         payload = {"lastClient": int(Config.last_client),
-                   "running": True}
+                   "running": True,
+                   "devices": devices}
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as handle:
@@ -1386,18 +1590,19 @@ def presence_writer():
 
 
 def authorized(handler, _query):
-    # Header only: a token in the query string would end up in the access log
-    # and in shell history. Compare bytes so malformed/non-ASCII input cannot
-    # raise TypeError inside the request thread.
+    """Return the paired device id for this request, or None.
+
+    Header only: a token in the query string would end up in the access log and
+    in shell history. Tokens are compared as bytes per device so a malformed or
+    non-ASCII value cannot raise inside the request thread.
+    """
     token = handler.headers.get("X-Token") or ""
-    try:
-        ok = bool(token) and secrets.compare_digest(
-            token.encode("utf-8"), Config.token.encode("utf-8"))
-    except (UnicodeEncodeError, TypeError):
-        ok = False
-    if ok:
-        touch_client()
-    return ok
+    device_id, _entry = device_by_token(token)
+    if device_id is None:
+        return None
+    touch_device(device_id)
+    touch_client()
+    return device_id
 
 
 class _HeaderLimit:
@@ -1437,6 +1642,9 @@ class _HeaderLimit:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "omarchy-remote"
+    # Filled in by _require_auth; every authenticated handler knows whose
+    # request it is answering.
+    device = None
     protocol_version = "HTTP/1.1"
     # A client that opens a socket and sends nothing must not hold a thread
     # forever. This is the per-read/write socket timeout, backed by the
@@ -1476,9 +1684,11 @@ class Handler(BaseHTTPRequestHandler):
         or public request cannot keep a worker slot alive through HTTP/1.1
         keep-alive.
         """
-        if not authorized(self, query):
+        device_id = authorized(self, query)
+        if device_id is None:
             self.close_connection = True
             return False
+        self.device = device_id
         try:
             self.server.clear_deadline(self.connection)
         except AttributeError:
@@ -1563,6 +1773,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, {"error": "unauthorized"})
             state = {"media": media_state(), "volume": volume_state(),
                      "pair": {"fingerprint": Config.fingerprint},
+                     # Who is paired and who is connected right now; the phone
+                     # and the bar both use this.
+                     "devices": online_devices(),
+                     "deviceId": self.device,
+                     "deviceName": (read_devices().get(self.device) or {}).get("name", ""),
                      "notificationsMuted": notifications_muted(),
                      "disconnected": os.path.exists(DISCONNECT_FILE),
                      "mirror": MIRROR.state(),
@@ -1583,7 +1798,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, {"error": "unauthorized"})
             # Read and clear under one lock: two overlapping polls must not both
             # execute the same reply action.
-            actions = pop_actions()
+            actions = pop_actions(self.device)
             return self._send(200, {"actions": actions})
 
         if path == "/api/shortcuts":
@@ -1598,7 +1813,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/clipboard/out":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
-            return self._send(200, clipboard_out_state())
+            return self._send(200, clipboard_out_state(self.device))
 
         if path == "/api/outbox":
             if not self._require_auth(query):
@@ -1606,7 +1821,7 @@ class Handler(BaseHTTPRequestHandler):
             item_id = query.get("id", [""])[0]
             if item_id:
                 return self._send_outbox_file(item_id)
-            return self._send(200, {"items": outbox_items()})
+            return self._send(200, {"items": outbox_items(self.device)})
 
         if path == "/api/mirror/video":
             if not self._require_auth(query):
@@ -1673,6 +1888,44 @@ class Handler(BaseHTTPRequestHandler):
                 return
             self.rfile.read(2)
             yield data
+
+    def _pair(self):
+        """Exchange the QR pairing key for a per-device token."""
+        peer = self.client_address[0] if self.client_address else "?"
+        now = time.time()
+        attempts = [t for t in PAIR_ATTEMPTS.get(peer, []) if now - t < PAIR_WINDOW]
+        if len(attempts) >= PAIR_MAX_ATTEMPTS:
+            self.close_connection = True
+            return self._send(429, {"error": "too many pairing attempts"})
+        attempts.append(now)
+        PAIR_ATTEMPTS[peer] = attempts
+
+        try:
+            body = self._json_body()
+        except OverflowError:
+            return self._send(413, {"error": "body too large"})
+        except ValueError:
+            return self._send(400, {"error": "bad JSON"})
+
+        key = str(body.get("key") or "")
+        expected = Config.pairing_key or ""
+        try:
+            ok = bool(key) and bool(expected) and secrets.compare_digest(
+                key.encode("utf-8", "ignore"), expected.encode("utf-8", "ignore"))
+        except (UnicodeEncodeError, TypeError):
+            ok = False
+        if not ok:
+            # Deliberately vague: no hint about whether the key exists.
+            self.close_connection = True
+            return self._send(401, {"error": "unauthorized"})
+
+        device_id = safe_device_id(body.get("id"))
+        name = str(body.get("name") or "Phone")
+        token = register_device(device_id, name)
+        PAIR_ATTEMPTS.pop(peer, None)
+        print(f"omarchy-remote: paired {name} ({device_id})", flush=True)
+        return self._send(200, {"ok": True, "deviceId": device_id, "token": token,
+                                "name": (read_devices().get(device_id) or {}).get("name", name)})
 
     def _mirror_video_in(self):
         """Receives the phone's H.264 and hands it to the local viewer."""
@@ -1845,7 +2098,7 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _send_outbox_file(self, item_id):
-        path = outbox_path(item_id)
+        path = outbox_path(self.device, item_id)
         if path is None:
             return self._send(404, {"error": "not found"})
         try:
@@ -1921,6 +2174,13 @@ class Handler(BaseHTTPRequestHandler):
         from urllib.parse import urlparse, unquote
         path = urlparse(self.path).path
         query = self._query()
+
+        # Pairing is the one endpoint that is not token-authenticated: the phone
+        # has only the key from the QR code at this point. It trades that key for
+        # a token of its own, which is what every later request uses.
+        if path == "/api/pair":
+            return self._pair()
+
         if not self._require_auth(query):
             return self._send(401, {"error": "unauthorized"})
 
@@ -2086,6 +2346,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             return self._send(400, {"error": "unknown action"})
 
+        if path == "/api/unpair":
+            # One phone forgets this computer. The service keeps serving the
+            # others, so unpairing a lost phone no longer disconnects the rest.
+            device_id = self.device
+            with DEVICES_LOCK:
+                devices = read_devices()
+                devices.pop(device_id, None)
+                write_devices(devices)
+            for leftover in (device_notifications_file(device_id),
+                             device_actions_file(device_id),
+                             device_clipboard(device_id)):
+                try:
+                    os.unlink(leftover)
+                except OSError:
+                    pass
+            rebuild_merged_notifications()
+            print(f"omarchy-remote: unpaired {device_id}", flush=True)
+            return self._send(200, {"ok": True})
+
         if path == "/api/disconnect":
             # The phone says goodbye: stop serving so the bar shows "stopped".
             ensure_runtime()
@@ -2136,7 +2415,7 @@ class Handler(BaseHTTPRequestHandler):
                               "canReply": bool(item.get("canReply", False)),
                               "canRead": bool(item.get("canRead", False)),
                               "time": int(time.time())})
-            write_notifications(clean)
+            write_device_notifications(self.device, clean)
             return self._send(200, {"ok": True, "count": len(clean)})
 
         if path == "/api/notify/action":
@@ -2158,17 +2437,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "reply not supported"})
             if kind == "read" and not target.get("canRead"):
                 return self._send(400, {"error": "read not supported"})
+            # The bar only knows the notification key; the server knows which
+            # phone pushed it, so the reply goes back to that phone and not to
+            # whichever one happens to poll next.
+            owner = notification_owner(key)
+            if owner is None:
+                return self._send(404, {"error": "notification gone"})
             action = {"kind": kind, "key": key, "text": text,
                       "time": int(time.time())}
-            push_action(action)
-            write_notifications([i for i in items if i.get("key") != key])
+            push_action(action, owner)
+            write_device_notifications(
+                owner, [i for i in read_device_notifications(owner)
+                        if i.get("key") != key])
             return self._send(200, {"ok": True})
 
         if path == "/api/outbox/ack":
             item_id = body.get("id")
             if not isinstance(item_id, str) or not item_id:
                 return self._send(400, {"error": "missing id"})
-            path = outbox_path(item_id)
+            path = outbox_path(self.device, item_id)
             if path is None:
                 return self._send(404, {"error": "not found"})
             # The phone acks only after the file is fully written to storage,
@@ -2347,8 +2634,17 @@ def serve(bind, port):
     ensure_runtime()
     require_platform()
     Config.bind, Config.port = bind, port
-    Config.token = os.environ.get("OMARCHY_REMOTE_TOKEN") or secrets.token_urlsafe(32)
+    # A fresh key per start is what makes the QR code meaningful: it is the only
+    # way to become a new paired device. Device tokens are NOT rotated, so a
+    # phone that is already paired keeps working across a restart.
+    Config.pairing_key = os.environ.get("OMARCHY_REMOTE_PAIRING") or secrets.token_urlsafe(32)
+    with open(PAIRING_FILE, "w", encoding="utf-8") as handle:
+        handle.write(Config.pairing_key)
+    os.chmod(PAIRING_FILE, 0o600)
     Config.fingerprint = make_cert()
+    # A stable token for this computer's own bar; it must survive restarts so the
+    # widget never has to re-authenticate.
+    local_token = register_device(LOCAL_DEVICE, "This computer")
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(CERT_FILE, KEY_FILE)
@@ -2365,9 +2661,11 @@ def serve(bind, port):
     with open(PID_FILE, "w", encoding="utf-8") as handle:
         handle.write(str(os.getpid()))
     os.chmod(STATE_FILE, 0o600)
+    # The bar reads this file and sends it as X-Token; it is the local device's
+    # token, not the pairing key.
     token_file = os.path.join(RUNTIME, "token")
     with open(token_file, "w", encoding="utf-8") as handle:
-        handle.write(Config.token)
+        handle.write(local_token)
     os.chmod(token_file, 0o600)
 
     # Keep the QR file private; the phone reads it off the screen.
@@ -2381,12 +2679,18 @@ def serve(bind, port):
     sys.stdout.flush()
 
     # A new session must not inherit cards, replies, or clipboard text from the
-    # previous one: the token and certificate have changed, so the phone is a new
-    # client and old queued actions could target an unrelated notification.
-    for path in (DISCONNECT_FILE, NOTIFICATIONS_FILE, NOTIFICATIONS_LIVE,
-                 NOTIFY_ACTIONS_FILE, CLIPBOARD_OUT):
+    # previous one: a different notification may now own the same key. Device
+    # tokens and their outboxes are deliberately kept, so a paired phone does not
+    # have to scan the QR again after a restart.
+    for path in (DISCONNECT_FILE, NOTIFICATIONS_FILE, NOTIFICATIONS_LIVE):
         try:
             os.unlink(path)
+        except FileNotFoundError:
+            pass
+    clear_actions()
+    for leftover in (CLIPBOARD_OUT,):
+        try:
+            os.unlink(leftover)
         except FileNotFoundError:
             pass
     Config.started = int(time.time())
@@ -2525,10 +2829,16 @@ def cmd_stop(_args):
         except OSError:
             pass
     clear_actions()
-    try:
-        os.unlink(CLIPBOARD_OUT)
-    except FileNotFoundError:
-        pass
+    for leftover in (CLIPBOARD_OUT,):
+        try:
+            os.unlink(leftover)
+        except FileNotFoundError:
+            pass
+    for name in (os.listdir(CLIPBOARD_ROOT) if os.path.isdir(CLIPBOARD_ROOT) else []):
+        try:
+            os.unlink(os.path.join(CLIPBOARD_ROOT, name))
+        except OSError:
+            pass
     release_pointer()
     print(f"{APP}: stopped")
     return 0
@@ -2553,13 +2863,13 @@ def cmd_status(_args):
 def cmd_pair(_args):
     try:
         state = json.load(open(STATE_FILE, encoding="utf-8"))
-        token = open(os.path.join(RUNTIME, "token"), encoding="utf-8").read().strip()
+        token = open(PAIRING_FILE, encoding="utf-8").read().strip()
     except (OSError, ValueError):
         print(f"{APP}: not running", file=sys.stderr)
         return 1
     url = state.get("url", "")
     fp = state.get("fingerprint", "")
-    payload = f"{url}#t={token}&f={fp}"
+    payload = f"{url}#p={token}&f={fp}"
     print(payload, flush=True)
     qr = state.get("qr")
     if qr and shutil.which("qrencode"):

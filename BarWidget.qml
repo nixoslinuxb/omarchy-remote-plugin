@@ -39,16 +39,52 @@ BarWidget {
   property int refreshTick: 0
 
   readonly property bool running: service.url !== undefined && service.url !== ""
-  readonly property bool connected: {
-    var last = Number(presence.lastClient || 0)
-    return running && last > 0 && (Date.now() / 1000 - last) < 6
+  // Paired phones and whether each one is talking to the service right now.
+  readonly property var devices: {
+    var list = []
+    var map = presence.devices || ({})
+    for (var id in map) {
+      // "local" is this computer's own bar client, not a phone.
+      if (id === "local") continue
+      list.push({ id: id, name: map[id].name || "Phone",
+                  online: map[id].online === true })
+    }
+    list.sort(function (a, b) { return a.name.localeCompare(b.name) })
+    return list
+  }
+  readonly property var onlineDevices: devices.filter(function (d) { return d.online })
+  readonly property bool connected: running && onlineDevices.length > 0
+  // Target for the paste icon. Kept even while the phone is away, so the choice
+  // survives a short disconnect.
+  property string clipboardDevice: ""
+
+  function clipboardTarget() {
+    if (clipboardDevice !== "" && devices.some(function (d) { return d.id === clipboardDevice }))
+      return clipboardDevice
+    if (devices.length === 1) return devices[0].id
+    return ""
+  }
+
+  // Ask which phone when there is more than one; one phone is unambiguous.
+  property bool clipboardPickerOpen: false
+  function pickClipboardDevice(id) {
+    clipboardDevice = String(id)
+    clipboardPickerOpen = false
+    sendClipboard()
   }
   readonly property string qrPath: service.qr || ""
   // Hide the pairing code while a phone is actually attached.
-  readonly property bool qrVisible: qrPath !== "" && (!connected || showQr)
+  readonly property bool qrVisible: qrPath !== "" && (!connected || showQr) && !clipboardPickerOpen
 
   onConnectedChanged: if (!connected) showQr = false
-  onPopupOpenChanged: if (popupOpen) clipboardSent = false
+  onPopupOpenChanged: {
+    if (popupOpen) {
+      clipboardSent = false
+      clipboardPickerOpen = false
+    } else {
+      clipboardPickerOpen = false
+    }
+  }
   readonly property string mutePath: runtime + "/notifications-muted"
   property bool notificationsMuted: false
   readonly property string iconText: connected ? String.fromCodePoint(0xF0119) : String.fromCodePoint(0xF0989)
@@ -79,6 +115,13 @@ BarWidget {
   function sendClipboard() {
     if (!running) {
       startService()
+      return
+    }
+    if (devices.length === 0) return
+    // Several phones: the icon opens a short list underneath instead of
+    // guessing which one the user meant.
+    if (clipboardTarget() === "") {
+      clipboardPickerOpen = !clipboardPickerOpen
       return
     }
     clipboardSent = false
@@ -215,12 +258,13 @@ BarWidget {
   Process {
     id: clipper
     command: ["bash", "-c",
-      "mkdir -p \"$1\" || exit 1\n" +
-      "tmp=\"$1/.clip.$$\"\n" +
+      "dir=\"$1/clipboard-out\"\n" +
+      "mkdir -p \"$dir\" || exit 1\n" +
+      "tmp=\"$dir/.clip.$$\"\n" +
       "timeout 5 wl-paste --no-newline 2>/dev/null | head -c 1000000 > \"$tmp\" || { rm -f \"$tmp\"; exit 1; }\n" +
       "[ -s \"$tmp\" ] || { rm -f \"$tmp\"; exit 1; }\n" +
-      "mv -f \"$tmp\" \"$1/clipboard-out.txt\"",
-      "omarchy-remote-clip", root.runtime]
+      "mv -f \"$tmp\" \"$dir/$2.txt\"",
+      "omarchy-remote-clip", root.runtime, root.clipboardTarget()]
     // Only a real, non-empty clipboard counts as sent; an empty or failed
     // wl-paste exits non-zero so the icon does not lie.
     onExited: function (code, status) {
@@ -313,10 +357,106 @@ BarWidget {
           Text {
             textFormat: Text.PlainText
             text: !root.running ? "Service stopped"
-              : (root.connected ? "Connected" : "Phone not connected")
+              : root.devices.length === 0 ? "No phone paired"
+              : root.onlineDevices.length === 0
+                  ? root.devices.length + (root.devices.length === 1 ? " phone paired" : " phones paired")
+                  : root.onlineDevices.length === 1
+                      ? "Connected: " + root.onlineDevices[0].name
+                      : root.onlineDevices.length + " phones connected"
             color: root.connected ? root.accent : root.muted
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      // Who is paired, and who is online right now.
+      Column {
+        width: parent.width
+        spacing: Style.space(4)
+        visible: root.devices.length > 0
+
+        Repeater {
+          model: root.devices
+
+          Row {
+            required property var modelData
+            width: parent.width
+            spacing: Style.space(8)
+
+            Rectangle {
+              width: Style.space(7)
+              height: Style.space(7)
+              radius: width / 2
+              anchors.verticalCenter: parent.verticalCenter
+              color: modelData.online ? root.accent : root.muted
+            }
+
+            Text {
+              textFormat: Text.PlainText
+              text: modelData.name
+              color: root.foreground
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
+              width: parent.width - Style.space(24)
+            }
+          }
+        }
+      }
+
+      // Which phone the paste icon should use, shown where the icon is.
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: root.clipboardPickerOpen
+
+        Text {
+          textFormat: Text.PlainText
+          text: "Send the clipboard to which phone?"
+          color: root.foreground
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Repeater {
+          model: root.devices
+
+          Rectangle {
+            required property var modelData
+            width: parent.width
+            height: Style.space(38)
+            radius: Style.space(10)
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
+                           pickerArea.containsMouse ? 0.14 : 0.07)
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.10)
+
+            Text {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(12)
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: modelData.name
+              color: root.foreground
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            MouseArea {
+              id: pickerArea
+              anchors.fill: parent
+              hoverEnabled: true
+              // A sleeping phone still collects the file on its next poll, so the
+              // choice is allowed; only a phone that never appeared is greyed.
+              enabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.pickClipboardDevice(modelData.id)
+            }
+
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+            }
           }
         }
       }
@@ -326,7 +466,8 @@ BarWidget {
       // QR — only while nothing is connected, or when the user asks for it.
       Item {
         width: parent.width
-        visible: root.connected && !root.showQr ? false : true
+        visible: root.clipboardPickerOpen ? false
+                 : (root.connected && !root.showQr ? false : true)
         implicitHeight: visible ? Style.space(212) : 0
 
         Rectangle {

@@ -64,8 +64,17 @@ the paired connection — no adb, no scrcpy.
   **File delivered to phone** when the phone acknowledges that it wrote the file
   to its storage. The phone shows a matching Android notification, so a finished
   transfer is still visible when the app is in the background.
-- **Pairing**: the token lives in the URL fragment of the QR code and never
-  crosses the network. The phone pins the service certificate by SHA-256.
+- **Multi-phone**: each phone gets its own token when it pairs, so several
+  phones can be paired at once and each one only sees its own clipboard, file
+  queue and notification cards. The bar lists who is paired and who is online.
+- **Choosing a phone**: with one phone, *Send to phone* and the paste icon act
+  immediately. With several, Nautilus shows a device submenu and the paste icon
+  opens a short list under the panel.
+- **Pairing**: the QR code carries a one-time pairing key (never an API token),
+  and each phone trades it for a token of its own. The key is regenerated on
+  every start, so only a fresh QR can enrol a new phone — a phone that is
+  already paired keeps working across restarts. The phone pins the service
+  certificate by SHA-256.
 
 ## Requirements
 

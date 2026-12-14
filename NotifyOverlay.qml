@@ -222,7 +222,12 @@ PanelWindow {
 
                 Text {
                   textFormat: Text.PlainText
-                  text: String(card.modelData.title || card.modelData.app || "Phone")
+                  // Which phone the card came from, so a reply never goes to the
+                  // wrong device when more than one is paired.
+                  text: String(card.modelData.deviceName
+                               ? card.modelData.deviceName + " · "
+                                 + (card.modelData.title || card.modelData.app || "Phone")
+                               : (card.modelData.title || card.modelData.app || "Phone"))
                   color: root.foreground
                   font.family: Style.font.family
                   font.pixelSize: Style.font.body
