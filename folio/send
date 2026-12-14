@@ -1,0 +1,26 @@
+#!/bin/sh
+# Queues the selected files for the phone chosen in the Share > Send to Phone
+# submenu. Folio passes the chosen item's id in FOLIO_TARGET and the files as
+# arguments.
+
+binary="$(command -v omarchy-remote 2>/dev/null)"
+if [ -z "$binary" ]; then
+    for candidate in \
+        "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/yhcramo.remote/omarchy-remote" \
+        "$HOME/.local/bin/omarchy-remote"; do
+        if [ -x "$candidate" ]; then
+            binary="$candidate"
+            break
+        fi
+    done
+fi
+if [ -z "$binary" ]; then
+    echo '{"error": "Omarchy Remote is not installed."}'
+    exit 1
+fi
+
+if ! "$binary" send --device "$FOLIO_TARGET" "$@" >/dev/null; then
+    echo '{"error": "Could not queue the files."}'
+    exit 1
+fi
+echo '{"notice": "Queued for the phone."}'

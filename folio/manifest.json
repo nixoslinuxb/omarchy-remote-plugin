@@ -1,0 +1,9 @@
+{
+  "folio": 1,
+  "poll": { "command": ["./phones"], "every": 15 },
+  "section": { "title": "Phones" },
+  "actions": [
+    { "id": "send", "label": "Send to Phone", "menu": "share", "to": "items",
+      "files": true, "command": ["./send"], "busy": "Sending to %1…" }
+  ]
+}

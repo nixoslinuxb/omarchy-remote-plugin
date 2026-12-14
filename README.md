@@ -58,8 +58,8 @@ the paired connection — no adb, no scrcpy.
   check mark once the hand-off succeeded, and returns to its normal state the
   next time the panel is opened.
 - **Files**: phone uploads land in `~/Documents/omarchy-remote/`; the optional
-  Nautilus item **Send to phone** queues files for the phone. No size limit in
-  either direction.
+  Folio submenu **Share → Send to Phone → <phone>** (or `omarchy-remote send`)
+  queues files for the phone you pick. No size limit in either direction.
   The tray reports both ends of the transfer: a toast when files are queued, and
   **File delivered to phone** when the phone acknowledges that it wrote the file
   to its storage. The phone shows a matching Android notification, so a finished
@@ -110,7 +110,21 @@ omarchy plugin enable yhcramo.remote --section right
 The plugin directory contains the service itself, so nothing is copied into
 `~/.local/bin`.
 
-### Optional: Send to phone (Nautilus)
+### Optional: Send to phone
+
+**Folio** (Omarchy's file manager):
+
+```bash
+./folio-install.sh
+```
+
+It installs a Folio plugin under `~/.local/share/folio/plugins/omarchy-remote/`
+that lists the paired phones as items. Select files, then **Share → Send to
+Phone → <phone>**; the phone downloads them on its next poll. With several
+phones the submenu is the choice, so nothing is sent to a phone you weren't
+looking at. Reload plugins with F5 in Folio.
+
+**Nautilus**, if you use it instead:
 
 ```bash
 ./install.sh
@@ -118,8 +132,18 @@ nautilus -q
 ```
 
 `install.sh` copies `nautilus/send-to-phone.py` into
-`~/.local/share/nautilus-python/extensions/`. Right-click one or more files in
-Nautilus and choose **Send to phone**; the phone downloads them on its next poll.
+`~/.local/share/nautilus-python/extensions/`. Right-click one or more files and
+choose **Send to phone**; with several phones that is a submenu as well.
+
+**Command line**, for anything else (a script, a launcher, a keybind):
+
+```bash
+omarchy-remote send --device M2101K6G file.pdf   # by name or device id
+omarchy-remote send file.pdf                     # asks which phone
+```
+
+Without `--device` and with more than one phone paired, it opens Omarchy's
+menu so you pick there.
 
 ## Stop, restart, and removal
 
@@ -131,6 +155,7 @@ Nautilus and choose **Send to phone**; the phone downloads them on its next poll
   omarchy plugin remove yhcramo.remote
   rm -rf ~/.local/state/omarchy-remote        # outbox and mirror address
   rm -f ~/.local/share/nautilus-python/extensions/send-to-phone.py
+  rm -rf ~/.local/share/folio/plugins/omarchy-remote
   sudo ufw delete allow from 192.168.1.0/24 to any port 8765 proto tcp
   ```
 

@@ -1,0 +1,48 @@
+#!/bin/sh
+# Lists the phones paired with the Omarchy Remote service, so Folio can offer
+# them as "Send to Phone" targets. Reads the service's own runtime files; the
+# service does not have to be running for the list to appear.
+runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/omarchy-remote"
+
+exec python3 - "$runtime" <<'PY'
+import json
+import os
+import sys
+import time
+
+runtime = sys.argv[1]
+
+try:
+    with open(os.path.join(runtime, "devices.json"), encoding="utf-8") as handle:
+        devices = json.load(handle)
+except (OSError, ValueError):
+    devices = {}
+
+online = {}
+try:
+    with open(os.path.join(runtime, "presence.json"), encoding="utf-8") as handle:
+        for device_id, entry in (json.load(handle).get("devices") or {}).items():
+            online[device_id] = bool(entry.get("online"))
+except (OSError, ValueError, AttributeError):
+    pass
+
+items = []
+for device_id, entry in (devices or {}).items():
+    if device_id == "local":          # this computer's own bar client
+        continue
+    entry = entry or {}
+    created = entry.get("created")
+    details = []
+    if created:
+        details.append(["Paired", time.strftime("%Y-%m-%d %H:%M", time.localtime(created))])
+    items.append({
+        "id": device_id,
+        "name": entry.get("name") or "Phone",
+        "icon": "peer",
+        "subtitle": "online" if online.get(device_id) else "offline",
+        "details": details,
+    })
+
+items.sort(key=lambda item: item["name"].lower())
+print(json.dumps({"items": items}))
+PY

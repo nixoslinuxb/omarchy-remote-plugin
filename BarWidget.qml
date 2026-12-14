@@ -119,8 +119,10 @@ BarWidget {
     }
     if (devices.length === 0) return
     // Several phones: the icon opens a short list underneath instead of
-    // guessing which one the user meant.
-    if (clipboardTarget() === "") {
+    // guessing which one the user meant. The list comes up every time, not just
+    // on the first paste: reusing a remembered target silently sent earlier
+    // pastes to a phone the user was no longer looking at.
+    if (devices.length > 1) {
       clipboardPickerOpen = !clipboardPickerOpen
       return
     }
@@ -435,9 +437,16 @@ BarWidget {
             Text {
               anchors.left: parent.left
               anchors.leftMargin: Style.space(12)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(12)
               anchors.verticalCenter: parent.verticalCenter
               textFormat: Text.PlainText
-              text: modelData.name
+              elide: Text.ElideRight
+              // Which phone the previous paste went to, so the list still says
+              // where the last hand-off landed even though it asks again.
+              text: modelData.id === root.clipboardDevice
+                  ? modelData.name + "  ·  last used"
+                  : modelData.name
               color: root.foreground
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
               font.pixelSize: Style.font.bodySmall
