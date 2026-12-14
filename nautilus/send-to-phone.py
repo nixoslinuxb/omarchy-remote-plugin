@@ -8,6 +8,7 @@ the PC's own filesystem, so there is no size limit.
 import os
 import shutil
 import stat
+import tempfile
 import subprocess
 
 from gi import require_version
@@ -67,11 +68,12 @@ def _safe_dir(path):
     return True
 
 
-def unique_target(directory, name):
-    """Reserve a fresh name atomically and return an open, owner-only fd.
+def publish(directory, temporary, name):
+    """Give a finished temporary its final name, atomically.
 
-    O_EXCL|O_NOFOLLOW closes the race where a second account creates the target
-    (or a symlink at that name) between the existence check and the copy.
+    `os.link` fails when the name is taken, so concurrent senders cannot
+    overwrite each other and — unlike writing straight into the target — the
+    phone never lists a file that is still being copied.
     """
     stem, dot, ext = name.rpartition(".")
     counter = 0
@@ -80,8 +82,8 @@ def unique_target(directory, name):
         candidate = (stem + suffix + dot + ext) if dot else (name + suffix)
         target = os.path.join(directory, candidate)
         try:
-            fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-            return target, fd
+            os.link(temporary, target)
+            return target
         except FileExistsError:
             counter += 1
     raise OSError("too many files with the same name")
@@ -175,32 +177,29 @@ class SendToPhone(GObject.GObject, Nautilus.MenuProvider):
 
         queued = 0
         for path in paths:
-            handle = None
-            target = None
+            source = os.path.basename(path)
+            if not source:
+                continue
+            temporary = None
             try:
-                source = os.path.basename(path)
-                if not source:
-                    continue
-                target, fd = unique_target(directory, source)
-                handle = os.fdopen(fd, "wb")
-                with open(path, "rb") as src:
-                    shutil.copyfileobj(src, handle, 65536)
-                handle.close()
-                handle = None
-                os.chmod(target, 0o600)
+                # The outbox is polled while this runs: write to a dot-prefixed
+                # temporary (skipped by the listing) and publish it only once
+                # the copy is complete.
+                fd, temporary = tempfile.mkstemp(prefix=".incoming-", dir=directory)
+                with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                    shutil.copyfileobj(src, out, 65536)
+                os.chmod(temporary, 0o600)
+                publish(directory, temporary, source)
                 queued += 1
             except OSError:
-                if handle is not None:
+                # Never unlink a file another sender queued; only our temporary.
+                pass
+            finally:
+                if temporary is not None:
                     try:
-                        handle.close()
+                        os.unlink(temporary)
                     except OSError:
                         pass
-                if target is not None:
-                    try:
-                        os.unlink(target)   # never leave a half-written file
-                    except OSError:
-                        pass
-                continue
         if queued == 0:
             notify("Send to phone failed", "No file could be queued.")
             return

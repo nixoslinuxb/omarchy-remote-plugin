@@ -20,6 +20,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -79,9 +80,11 @@ def notify(title, body):
 def queue_files(paths):
     """Copy files into the service outbox so the phone picks them up.
 
-    Same private-directory rules as the Nautilus item: the outbox and its parent
-    must be ours and owner-only, and each target is reserved with O_EXCL so
-    nothing can race the copy.
+    The outbox is polled once a second, so a file must never be visible before
+    it is complete: the copy goes to a dot-prefixed temporary (which
+    `outbox_items` skips) and is then linked to its final name atomically.
+    Linking fails if the name is taken, which keeps the naming race closed
+    without ever writing into a file that already exists.
     """
     import stat as _stat
 
@@ -98,10 +101,18 @@ def queue_files(paths):
 
     queued = 0
     for path in paths:
+        name = os.path.basename(path)
+        if not name:
+            continue
+        temporary = None
         try:
-            name = os.path.basename(path)
-            if not name:
-                continue
+            # mkstemp creates 0600 with O_EXCL, and the leading dot keeps the
+            # half-written file out of the phone's listing.
+            fd, temporary = tempfile.mkstemp(prefix=".incoming-", dir=directory)
+            with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+                shutil.copyfileobj(src, out, 65536)
+            os.chmod(temporary, 0o600)
+
             stem, dot, ext = name.rpartition(".")
             counter = 0
             while True:
@@ -109,22 +120,23 @@ def queue_files(paths):
                 candidate = (stem + suffix + dot + ext) if dot else (name + suffix)
                 target = os.path.join(directory, candidate)
                 try:
-                    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                                 | os.O_NOFOLLOW, 0o600)
+                    os.link(temporary, target)
                     break
                 except FileExistsError:
                     counter += 1
                     if counter > 999:
                         raise OSError("too many files")
-            with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
-                shutil.copyfileobj(src, out, 65536)
-            os.chmod(target, 0o600)
             queued += 1
         except OSError:
-            try:
-                os.unlink(target)
-            except (OSError, UnboundLocalError):
-                pass
+            # Only the temporary belongs to this attempt; a queued file that was
+            # already there is never touched.
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
     return queued
 
 
