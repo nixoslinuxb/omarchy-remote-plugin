@@ -2606,6 +2606,13 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(500, {"error": f"cannot create file: {error}"})
             deadline = time.monotonic() + RELAY_UPLOAD_DEADLINE
             written = 0
+            # read1() performs at most one socket read, so the deadline is
+            # checked between every chunk on the wire. Plain read(n) on the
+            # buffered reader can loop internally until n bytes arrive, and a
+            # peer trickling one byte at a time could keep it there past the
+            # deadline. The socket timeout is capped by the remaining time as a
+            # second guard for a read that blocks completely.
+            reader = getattr(self.rfile, "read1", None) or self.rfile.read
             try:
                 with os.fdopen(target_fd, "wb") as handle:
                     remaining = length
@@ -2614,7 +2621,7 @@ class Handler(BaseHTTPRequestHandler):
                         if left <= 0:
                             raise TimeoutError("upload deadline passed")
                         self.connection.settimeout(min(RELAY_READ_TIMEOUT, left))
-                        chunk = self.rfile.read(min(65536, remaining))
+                        chunk = reader(min(65536, remaining))
                         if not chunk:
                             break
                         handle.write(chunk)
@@ -2643,6 +2650,13 @@ class Handler(BaseHTTPRequestHandler):
                                     "name": queued, "device": relay})
         finally:
             relay_release(relay, length)
+            # Put the connection back the way the server set it up, so a
+            # keep-alive request after this one is not governed by whatever
+            # timeout this upload happened to need.
+            try:
+                self.connection.settimeout(self.server.HANDSHAKE_TIMEOUT)
+            except OSError:
+                pass
             if target is not None:
                 try:
                     os.unlink(target)
