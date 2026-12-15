@@ -89,6 +89,66 @@ def publish(directory, temporary, name):
     raise OSError("too many files with the same name")
 
 
+def _safe_name(name):
+    name = os.path.basename(name or "").strip()
+    name = "".join(ch for ch in name if ch.isprintable() and ch not in "/\\\0")
+    name = name.lstrip(".")
+    return name or "file"
+
+
+def _queue_one(directory, path, subdirs):
+    """Copy one file into the outbox (optionally inside subfolders)."""
+    target_dir = os.path.join(directory, *subdirs) if subdirs else directory
+    if subdirs:
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    temporary = None
+    try:
+        fd, temporary = tempfile.mkstemp(prefix=".incoming-", dir=directory)
+        with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
+            shutil.copyfileobj(src, out, 65536)
+        os.chmod(temporary, 0o600)
+        publish(target_dir, temporary, _safe_name(os.path.basename(path)))
+        return True
+    except OSError:
+        return False
+    finally:
+        if temporary is not None:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def _queue_path(directory, path):
+    """Queue a file, or every file of a folder tree, into the outbox.
+
+    Folders keep their structure so the phone saves them under
+    Downloads/OmarchyRemote/<folder>/...; symlinks and hidden entries are
+    skipped so the queue never follows a link out of what was picked.
+    """
+    if not os.path.isdir(path):
+        return 1 if _queue_one(directory, path, []) else 0
+    top = _safe_name(os.path.basename(path))
+    queued = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = sorted(d for d in dirs
+                         if not d.startswith(".")
+                         and not os.path.islink(os.path.join(root, d)))
+        rel = os.path.relpath(root, path)
+        sub = [top]
+        if rel != ".":
+            sub += [p for p in rel.split(os.sep) if p]
+        for name in sorted(files):
+            if name.startswith("."):
+                continue
+            full = os.path.join(root, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            if _queue_one(directory, full, [_safe_name(p) for p in sub]):
+                queued += 1
+    return queued
+
+
 def notify(title, body):
     """Best-effort desktop toast; the queue itself never depends on it."""
     if not shutil.which("notify-send"):
@@ -177,8 +237,7 @@ class SendToPhone(GObject.GObject, Nautilus.MenuProvider):
         paths = []
         seen = set()
         for item in files:
-            if item.is_directory():
-                continue
+            # Folders are queued with their contents, not skipped.
             location = item.get_location()
             path = location.get_path() if location else None
             if path and path not in seen:
@@ -192,7 +251,7 @@ class SendToPhone(GObject.GObject, Nautilus.MenuProvider):
         if not paths:
             return []
 
-        label = "Send to phone" if len(paths) == 1 else f"Send {len(paths)} files to phone"
+        label = "Send to phone" if len(paths) == 1 else f"Send {len(paths)} items to phone"
         devices = paired_devices()
 
         # No phone paired yet: keep the item, but say so instead of doing nothing.
@@ -252,35 +311,15 @@ class SendToPhone(GObject.GObject, Nautilus.MenuProvider):
 
         queued = 0
         for path in paths:
-            source = os.path.basename(path)
-            if not source:
+            if not os.path.basename(path):
                 continue
-            temporary = None
-            try:
-                # The outbox is polled while this runs: write to a dot-prefixed
-                # temporary (skipped by the listing) and publish it only once
-                # the copy is complete.
-                fd, temporary = tempfile.mkstemp(prefix=".incoming-", dir=directory)
-                with os.fdopen(fd, "wb") as out, open(path, "rb") as src:
-                    shutil.copyfileobj(src, out, 65536)
-                os.chmod(temporary, 0o600)
-                publish(directory, temporary, source)
-                queued += 1
-            except OSError:
-                # Never unlink a file another sender queued; only our temporary.
-                pass
-            finally:
-                if temporary is not None:
-                    try:
-                        os.unlink(temporary)
-                    except OSError:
-                        pass
+            queued += _queue_path(directory, path)
         if queued == 0:
             notify("Send to phone failed", "No file could be queued.")
             return
         name = next((d["name"] for d in paired_devices() if d["id"] == device_id),
                     "phone")
-        if queued == 1:
+        if queued == 1 and len(paths) == 1 and os.path.isfile(paths[0]):
             notify("Queued for " + name, os.path.basename(paths[0]))
         else:
             notify("Queued for " + name, f"{queued} files")

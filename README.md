@@ -57,12 +57,15 @@ the paired connection — no adb, no scrcpy.
   publish this computer's clipboard for the phone. The paste icon turns into a
   check mark once the hand-off succeeded, and returns to its normal state the
   next time the panel is opened.
-- **Files**: phone uploads land in `~/Documents/omarchy-remote/`; the optional
-  Folio submenu **Share → Send to Phone → <phone>** (or `omarchy-remote send`)
-  queues files for the phone you pick. No size limit in either direction.
-  The tray reports both ends of the transfer: a toast when files are queued, and
-  **File delivered to phone** when the phone acknowledges that it wrote the file
-  to its storage. The phone shows a matching Android notification, so a finished
+- **Files and folders**: phone uploads land in `~/Documents/omarchy-remote/`;
+  chosen folders (several at once) keep their folder tree below it. The
+  optional Folio submenu **Share → Send to Phone → <phone>**, the Nautilus
+  item or `omarchy-remote send` queue files **or whole folders** for the phone
+  you pick; the phone saves them under `Downloads/OmarchyRemote/` with the
+  same folder structure. No size limit in either direction. The tray reports
+  both ends of the transfer: a toast when files are queued, and **File
+  delivered to phone** when the phone acknowledges that it wrote the file to
+  its storage. The phone shows a matching Android notification, so a finished
   transfer is still visible when the app is in the background.
 - **Multi-phone**: each phone gets its own token when it pairs, so several
   phones can be paired at once and each one only sees its own clipboard, file
@@ -72,17 +75,26 @@ the paired connection — no adb, no scrcpy.
   request without one gets a fresh id of its own. A phone that drops back to the
   QR screen and scans again therefore keeps its identity instead of appearing as
   a duplicate.
-- **Sharing between phones**: from a phone you can hand your clipboard or files
-  to another paired phone, with the computer relaying it. When more than one
-  phone is online, **Send clipboard** and **Send files** ask which device the
-  share goes to — the computer itself or one of the connected phones. Shared
+- **Sharing between phones**: from a phone you can hand your clipboard, files
+  or folders to another paired phone. When more than one phone is online,
+  **Send clipboard**, **Send files** and **Send folders** ask which device the
+  share goes to — the computer itself or one of the connected phones. Two
+  paths exist: the computer can relay the share, or the sender can tap the
+  bolt on a phone's row to send **directly** to that phone (P2P) once both
+  phones have the listener up; the computer only introduces them (address,
+  certificate pin and a short-lived token) and never carries the bytes. Shared
   clipboard text is an **offer**: the target phone shows who sent it and only
   writes it to its clipboard when accepted, so a paired sender cannot replace
-  someone's clipboard silently. A shared file waits in the target's outbox and
-  lands in its `Downloads/OmarchyRemote/`. Phone-to-phone transfers are bounded
-  (at most 1 GiB per file, 2 GiB / 200 files queued per recipient), while files
-  the computer itself sends stay unlimited. A phone only ever sees its own
-  clipboard, file queue and notification cards.
+  someone's clipboard silently. A shared file waits in the target's outbox
+  (relay) or streams straight into its `Downloads/OmarchyRemote/` (direct).
+  Relayed phone-to-phone transfers are bounded (at most 1 GiB per file,
+  2 GiB / 200 files queued per recipient), while files the computer itself
+  sends stay unlimited. A phone only ever sees its own clipboard, file queue
+  and notification cards.
+- **Battery and finding the phone**: the bar shows each online phone's battery
+  (with a charging mark) and has a **ring** button per phone; `omarchy-remote
+  ring --device <phone>` does the same from a terminal. The phone rings and
+  vibrates for up to a minute, with a Stop action in its notification.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks

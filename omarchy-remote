@@ -610,12 +610,49 @@ def safe_filename(name, fallback="file"):
     return name
 
 
-def upload_target(name):
-    # Everything the phone sends lands in one place: ~/Documents/omarchy-remote.
-    # O_EXCL reserves the name atomically, so two uploads with the same name
-    # cannot both pick the same target and overwrite each other.
+def safe_relative_parts(raw, limit=32):
+    """Split a phone-supplied relative path into safe segments, or None.
+
+    Folder uploads carry their folder and subfolders as one relative path. Every
+    segment goes through the same rules as a file name, and empty, "." and
+    ".." segments are refused, so a path can never climb out of its destination.
+    """
+    if not isinstance(raw, str):
+        return None
+    raw = raw.replace("\\", "/").strip("/")
+    if not raw or len(raw) > 1024:
+        return None
+    parts = []
+    for piece in raw.split("/"):
+        if piece in ("", ".", "..") or piece.startswith("."):
+            return None
+        cleaned = safe_filename(piece)
+        if not cleaned or cleaned in (".", ".."):
+            return None
+        parts.append(cleaned)
+        if len(parts) > limit:
+            return None
+    return parts
+
+
+def upload_base():
     base = os.path.join(os.path.expanduser("~"), "Documents", UPLOAD_DIR_NAME)
     os.makedirs(base, exist_ok=True)
+    return base
+
+
+def upload_target(name, parts=None):
+    # Everything the phone sends lands in one place: ~/Documents/omarchy-remote.
+    # O_EXCL reserves the name atomically, so two uploads with the same name
+    # cannot both pick the same target and overwrite each other. `parts` keeps
+    # the folder structure of a folder upload below that same place.
+    root = upload_base()
+    base = os.path.join(root, *parts) if parts else root
+    os.makedirs(base, exist_ok=True)
+    real_root = os.path.realpath(root)
+    real_base = os.path.realpath(base)
+    if real_base != real_root and not real_base.startswith(real_root + os.sep):
+        raise OSError("destination escapes upload folder")
     stem, dot, ext = name.rpartition(".")
     counter = 0
     while counter < 10000:
@@ -768,13 +805,183 @@ def online_devices():
     for device_id, entry in read_devices().items():
         if device_id == LOCAL_DEVICE:
             continue
+        status = device_status(device_id) or {}
         out.append({
             "id": device_id,
             "name": entry.get("name") or "Phone",
             "online": now - int(entry.get("lastSeen") or 0) <= DEVICE_ONLINE_SECONDS,
+            "battery": status.get("battery", -1),
+            "charging": bool(status.get("charging", False)),
+            # True while the phone has a reachable listener for direct
+            # phone-to-phone sharing (registered in the last 30 seconds).
+            "p2p": p2p_endpoint(device_id) is not None,
         })
     out.sort(key=lambda item: item["name"].lower())
     return out
+
+
+# --- device status, ringing, and direct phone-to-phone -------------------
+#
+# Status (battery) and ring requests are short-lived runtime facts: the phone
+# re-reports battery every few seconds and a ring either gets picked up or
+# expires, so neither belongs in devices.json. Direct phone-to-phone endpoints
+# and introduction tokens are also kept in memory; the per-phone TLS material
+# for its listener is persisted in the state directory so it survives restarts.
+DEVICE_STATUS = {}
+DEVICE_STATUS_LOCK = threading.Lock()
+RINGS = {}
+RINGS_LOCK = threading.Lock()
+RING_TTL = 90
+P2P_ROOT = os.path.join(os.path.dirname(OUTBOX_ROOT), "p2p")
+P2P_ENDPOINTS = {}
+P2P_TOKENS = {}
+P2P_LOCK = threading.Lock()
+P2P_ENDPOINT_TTL = 30
+P2P_TOKEN_TTL = 600
+
+
+def set_device_status(device_id, battery, charging):
+    try:
+        level = int(battery)
+    except (TypeError, ValueError):
+        return False
+    level = max(0, min(100, level))
+    with DEVICE_STATUS_LOCK:
+        DEVICE_STATUS[device_id] = {"battery": level, "charging": bool(charging),
+                                    "at": int(time.time())}
+    return True
+
+
+def device_status(device_id):
+    with DEVICE_STATUS_LOCK:
+        entry = DEVICE_STATUS.get(device_id)
+        return dict(entry) if entry else None
+
+
+def request_ring(device_id):
+    with RINGS_LOCK:
+        now = int(time.time())
+        for key, value in list(RINGS.items()):
+            if now - value.get("at", 0) > RING_TTL:
+                RINGS.pop(key, None)
+        entry = {"id": secrets.token_urlsafe(9), "at": now}
+        RINGS[device_id] = entry
+        return entry
+
+
+def pending_ring(device_id):
+    with RINGS_LOCK:
+        entry = RINGS.get(device_id)
+        if not entry:
+            return None
+        if int(time.time()) - entry.get("at", 0) > RING_TTL:
+            RINGS.pop(device_id, None)
+            return None
+        return {"id": entry["id"], "at": entry["at"]}
+
+
+def clear_ring(device_id, ring_id):
+    with RINGS_LOCK:
+        entry = RINGS.get(device_id)
+        if entry and entry.get("id") == ring_id:
+            RINGS.pop(device_id, None)
+            return True
+        return False
+
+
+def p2p_cert_paths(device_id):
+    os.makedirs(P2P_ROOT, mode=0o700, exist_ok=True)
+    name = safe_device_id(device_id)
+    return os.path.join(P2P_ROOT, name + ".pem"), os.path.join(P2P_ROOT, name + ".key")
+
+
+def p2p_credentials(device_id):
+    """TLS material for one phone's own listener, generated once per phone.
+
+    The phone never has to generate a self-signed certificate itself: this
+    computer already depends on openssl for its own certificate. Senders pin
+    the fingerprint this returns when the computer introduces them to the
+    phone, so the phone's key never has to leave the phone after this hand-off.
+    """
+    cert, key = p2p_cert_paths(device_id)
+    if not (os.path.isfile(cert) and os.path.isfile(key)):
+        tmp_cert, tmp_key = cert + ".tmp", key + ".tmp"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec",
+             "-pkeyopt", "ec_paramgen_curve:prime256v1",
+             "-keyout", tmp_key, "-out", tmp_cert,
+             "-days", "365", "-nodes",
+             "-subj", "/CN=omarchy-remote-p2p"],
+            check=True, capture_output=True)
+        os.chmod(tmp_key, 0o600)
+        os.replace(tmp_key, key)
+        os.replace(tmp_cert, cert)
+    with open(cert, encoding="utf-8") as handle:
+        cert_pem = handle.read()
+    with open(key, encoding="utf-8") as handle:
+        key_pem = handle.read()
+    return {"certPem": cert_pem, "keyPem": key_pem,
+            "fingerprint": fingerprint(cert)}
+
+
+def p2p_register(device_id, host, port):
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(host, str) or not host or not (1 <= port <= 65535):
+        return False
+    cert, _key = p2p_cert_paths(device_id)
+    if not os.path.isfile(cert):
+        return False
+    fp = fingerprint(cert)
+    with P2P_LOCK:
+        P2P_ENDPOINTS[device_id] = {"host": host, "port": port,
+                                    "fingerprint": fp, "at": time.time()}
+    return True
+
+
+def p2p_endpoint(device_id):
+    with P2P_LOCK:
+        entry = P2P_ENDPOINTS.get(device_id)
+        if not entry or time.time() - entry["at"] > P2P_ENDPOINT_TTL:
+            return None
+        return dict(entry)
+
+
+def p2p_intro(sender, target):
+    """Hand one phone the address, pin and one-use token for another phone."""
+    endpoint = p2p_endpoint(target)
+    if endpoint is None:
+        return None
+    now = time.time()
+    token = secrets.token_urlsafe(24)
+    with P2P_LOCK:
+        for key, value in list(P2P_TOKENS.items()):
+            if now - value.get("at", 0) > P2P_TOKEN_TTL:
+                P2P_TOKENS.pop(key, None)
+        P2P_TOKENS[token] = {"from": sender, "to": target, "at": now}
+    names = {d["id"]: d["name"] for d in phone_devices()}
+    return {"host": endpoint["host"], "port": endpoint["port"],
+            "fingerprint": endpoint["fingerprint"], "token": token,
+            "from": sender, "fromName": names.get(sender, "Phone"),
+            "to": target}
+
+
+def p2p_verify(token, recipient):
+    """Who is allowed to talk to this recipient, or None when the token fails."""
+    if not isinstance(token, str) or not token:
+        return None
+    with P2P_LOCK:
+        entry = P2P_TOKENS.get(token)
+        if not entry or entry.get("to") != recipient:
+            return None
+        if time.time() - entry.get("at", 0) > P2P_TOKEN_TTL:
+            P2P_TOKENS.pop(token, None)
+            return None
+        sender = entry["from"]
+    names = {d["id"]: d["name"] for d in phone_devices()}
+    return {"from": sender, "fromName": names.get(sender, "Phone")}
 
 
 def notifications_dir():
@@ -1349,25 +1556,44 @@ def relay_phone(device_id, sender):
     return device_id if device_id in read_devices() else None
 
 
+def _walk_outbox(directory, limit=None):
+    """Yield (relative path, size) for regular files, never following links."""
+    found = 0
+    stack = [("", directory)]
+    while stack:
+        prefix, current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                entries = sorted(entries, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name.startswith(".") or entry.is_symlink():
+                continue
+            rel = f"{prefix}{entry.name}"
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((rel + "/", entry.path))
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                size = entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+            found += 1
+            yield rel, size
+            if limit is not None and found >= limit:
+                return
+
+
 def outbox_usage(device_id):
     """How many files and bytes are already queued for one phone."""
+    directory = os.path.join(OUTBOX_ROOT, safe_device_id(device_id))
     count = 0
     total = 0
-    directory = os.path.join(OUTBOX_ROOT, safe_device_id(device_id))
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if entry.name.startswith("."):
-                    continue
-                try:
-                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
-                        continue
-                    total += entry.stat(follow_symlinks=False).st_size
-                    count += 1
-                except OSError:
-                    continue
-    except OSError:
-        return 0, 0
+    for _rel, size in _walk_outbox(directory):
+        count += 1
+        total += size
     return count, total
 
 
@@ -1409,59 +1635,58 @@ def relay_release(device_id, length):
 
 def outbox_items(device_id):
     items = []
-    directory = device_outbox(device_id)
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if entry.name.startswith(".") or entry.is_symlink():
-                    continue
-                try:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    size = entry.stat(follow_symlinks=False).st_size
-                except OSError:
-                    continue
-                items.append({"id": entry.name, "name": entry.name, "size": size})
-                # Bounded so one busy queue cannot turn a one-second poll into
-                # an unbounded directory walk. Anything left is listed on the
-                # next poll after these are acknowledged.
-                if len(items) >= OUTBOX_LIST_LIMIT:
-                    break
-    except OSError:
-        return items
+    directory = os.path.join(OUTBOX_ROOT, safe_device_id(device_id))
+    # Bounded so one busy queue cannot turn a one-second poll into an unbounded
+    # directory walk. Anything left is listed on the next poll after these are
+    # acknowledged. Folder items carry their relative path as both id and name.
+    for rel, size in _walk_outbox(directory, limit=OUTBOX_LIST_LIMIT):
+        items.append({"id": rel, "name": rel, "size": size})
     items.sort(key=lambda item: item["id"])
     return items
 
 
 def outbox_path(device_id, item_id):
-    name = safe_filename(item_id)
-    path = os.path.join(device_outbox(device_id), name)
+    parts = safe_relative_parts(item_id)
+    if not parts:
+        return None
+    directory = os.path.join(OUTBOX_ROOT, safe_device_id(device_id))
+    path = os.path.join(directory, *parts)
+    real_dir = os.path.realpath(directory)
+    real_path = os.path.realpath(path)
+    if not real_path.startswith(real_dir + os.sep):
+        return None
     return path if os.path.isfile(path) and not os.path.islink(path) else None
 
 
-def publish_outbox_temp(directory, temporary, name):
+def publish_outbox_temp(directory, temporary, name, parts=None):
     """Link a finished temporary file into an outbox under a free name.
 
     The outbox is polled while files are written, so bytes go to a dot-prefixed
     temporary the listing skips and only then get linked into place: the phone
     never sees a half-written file, and an existing name is never overwritten
-    (`os.link` fails when the name is taken).
+    (`os.link` fails when the name is taken). `parts` places the file in
+    subfolders of the outbox (folder sends) and the returned name is then the
+    relative path.
     """
+    target_dir = os.path.join(directory, *parts) if parts else directory
+    if parts:
+        os.makedirs(target_dir, mode=0o700, exist_ok=True)
+    prefix = "/".join(parts) + "/" if parts else ""
     stem, dot, ext = name.rpartition(".")
     counter = 0
     while counter < 10000:
         suffix = f"-{counter}" if counter else ""
         candidate = (stem + suffix + dot + ext) if dot else (name + suffix)
         try:
-            os.link(temporary, os.path.join(directory, candidate))
-            return candidate
+            os.link(temporary, os.path.join(target_dir, candidate))
+            return prefix + candidate
         except FileExistsError:
             counter += 1
     raise OSError("too many files with the same name")
 
 
-def queue_file(device_id, source):
-    """Copy one file into a phone's outbox and return the queued name."""
+def queue_blob(device_id, source, parts):
+    """Copy one file into a phone's outbox at a relative folder path."""
     directory = device_outbox(device_id)
     name = safe_filename(os.path.basename(source))
     temporary = None
@@ -1470,13 +1695,53 @@ def queue_file(device_id, source):
         with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
             shutil.copyfileobj(src, out, 65536)
         os.chmod(temporary, 0o600)
-        return publish_outbox_temp(directory, temporary, name)
+        return publish_outbox_temp(directory, temporary, name, parts)
     finally:
         if temporary is not None:
             try:
                 os.unlink(temporary)
             except OSError:
                 pass
+
+
+def queue_file(device_id, source):
+    """Copy one file into a phone's outbox and return the queued name."""
+    return queue_blob(device_id, source, None)
+
+
+def queue_path(device_id, source):
+    """Copy a file, or a whole folder tree, into a phone's outbox.
+
+    Returns the list of queued relative names. Folder files keep their folder
+    and subfolders, so the phone saves them as Downloads/OmarchyRemote/<folder>/….
+    Symlinks and hidden entries are skipped: the queue must not follow a link
+    out of the folder the user picked.
+    """
+    source = os.path.abspath(source)
+    if not os.path.isdir(source):
+        return [queue_file(device_id, source)]
+    top = safe_filename(os.path.basename(source))
+    queued = []
+    for root_dir, dirs, files in os.walk(source):
+        dirs[:] = sorted(d for d in dirs
+                         if not d.startswith(".")
+                         and not os.path.islink(os.path.join(root_dir, d)))
+        rel_root = os.path.relpath(root_dir, source)
+        for name in sorted(files):
+            if name.startswith("."):
+                continue
+            full = os.path.join(root_dir, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            parts = [top]
+            if rel_root != ".":
+                parts += [p for p in rel_root.split(os.sep) if p]
+            parts = [safe_filename(p) for p in parts + [name]]
+            try:
+                queued.append(queue_blob(device_id, full, parts[:-1]))
+            except OSError:
+                continue
+    return queued
 
 
 def phone_devices():
@@ -1936,9 +2201,12 @@ def presence_writer():
             if device_id == LOCAL_DEVICE:
                 continue
             last = int(entry.get("lastSeen") or 0)
+            status = device_status(device_id) or {}
             devices[device_id] = {"name": entry.get("name") or "Phone",
                                   "lastClient": last,
-                                  "online": now - last <= DEVICE_ONLINE_SECONDS}
+                                  "online": now - last <= DEVICE_ONLINE_SECONDS,
+                                  "battery": status.get("battery", -1),
+                                  "charging": bool(status.get("charging", False))}
         payload = {"lastClient": int(Config.last_client),
                    "running": True,
                    "devices": devices,
@@ -2163,7 +2431,10 @@ class Handler(BaseHTTPRequestHandler):
                      # the cards it pushed.
                      "notifications": [] if notifications_muted()
                      else (read_notifications() if self.device == LOCAL_DEVICE
-                           else read_device_notifications(self.device))}
+                           else read_device_notifications(self.device)),
+                     # A pending ring is addressed to one phone only.
+                     "ring": None if self.device == LOCAL_DEVICE
+                     else pending_ring(self.device)}
             return self._send(200, state)
         if path == "/api/art":
             if not self._require_auth(query):
@@ -2198,6 +2469,19 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
             return self._send(200, {"items": read_pending_clipboards(self.device)})
+
+        if path == "/api/p2p/intro":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            if self.device == LOCAL_DEVICE:
+                return self._send(400, {"error": "phone only"})
+            target = relay_phone(query.get("to", [""])[0], self.device)
+            if target is None:
+                return self._send(404, {"error": "unknown device"})
+            intro = p2p_intro(self.device, target)
+            if intro is None:
+                return self._send(409, {"error": "direct sharing is not available"})
+            return self._send(200, intro)
 
         if path == "/api/outbox":
             if not self._require_auth(query):
@@ -2528,6 +2812,16 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0:
             return self._send(400, {"error": "empty body"})
 
+        # Folder uploads carry the folder and subfolder as one relative path.
+        # With no path the file lands directly in the upload folder, as before.
+        rel_raw = query.get("path", [""])[0]
+        parts = None
+        if rel_raw:
+            parts = safe_relative_parts(unquote(rel_raw))
+            if not parts:
+                self.close_connection = True
+                return self._send(400, {"error": "bad path"})
+
         # A phone may share a file with another paired phone. The bytes land in
         # that phone's outbox instead of this computer's Documents folder.
         relay_name = query.get("device", [""])[0]
@@ -2535,10 +2829,10 @@ class Handler(BaseHTTPRequestHandler):
             relay = relay_phone(relay_name, self.device)
             if relay is None:
                 return self._send(404, {"error": "unknown device"})
-            return self._relay_upload(relay, name, length)
+            return self._relay_upload(relay, name, length, parts)
 
         try:
-            target, target_fd = upload_target(name)
+            target, target_fd = upload_target(name, parts)
         except OSError as error:
             return self._send(500, {"error": f"cannot create file: {error}"})
         written = 0
@@ -2575,7 +2869,7 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(200, {"ok": True, "path": target,
                                 "bytes": written, "name": os.path.basename(target)})
 
-    def _relay_upload(self, relay, name, length):
+    def _relay_upload(self, relay, name, length, parts=None):
         """Stream a phone's file into another phone's outbox, within quota.
 
         The computer is only a relay here and the recipient may be offline for
@@ -2641,7 +2935,7 @@ class Handler(BaseHTTPRequestHandler):
             if written == 0:
                 return self._send(400, {"error": "empty body"})
             try:
-                queued = publish_outbox_temp(directory, target, name)
+                queued = publish_outbox_temp(directory, target, name, parts)
             except OSError as error:
                 return self._send(500, {"error": f"cannot queue file: {error}"})
             print(f"omarchy-remote: file {self.device} -> {relay}: {queued} "
@@ -2760,6 +3054,63 @@ class Handler(BaseHTTPRequestHandler):
             print(f"omarchy-remote: clipboard offer {action}ed by {self.device}",
                   flush=True)
             return self._send(200, {"ok": True, "accepted": action == "accept"})
+
+        if path == "/api/device/status":
+            # The phone reports its battery so the bar can show it; the bar's
+            # own client has no battery to report.
+            if self.device == LOCAL_DEVICE:
+                return self._send(400, {"error": "phone only"})
+            if not set_device_status(self.device, body.get("battery"),
+                                     body.get("charging", False)):
+                return self._send(400, {"error": "bad battery"})
+            return self._send(200, {"ok": True})
+
+        if path == "/api/ring":
+            # Ringing a phone is a viewer action: the bar or the local CLI asks
+            # for it, never another phone.
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "viewer only"})
+            target = relay_phone(body.get("device"), self.device)
+            if target is None:
+                return self._send(404, {"error": "unknown device"})
+            entry = request_ring(target)
+            print(f"omarchy-remote: ring requested for {target}", flush=True)
+            return self._send(200, {"ok": True, "id": entry["id"], "device": target})
+
+        if path == "/api/ring/stop":
+            ring_id = body.get("id")
+            if self.device == LOCAL_DEVICE:
+                return self._send(400, {"error": "phone only"})
+            if not isinstance(ring_id, str) or not ring_id:
+                return self._send(400, {"error": "missing id"})
+            cleared = clear_ring(self.device, ring_id)
+            return self._send(200, {"ok": True, "stopped": cleared})
+
+        if path == "/api/p2p/credentials":
+            if self.device == LOCAL_DEVICE:
+                return self._send(400, {"error": "phone only"})
+            try:
+                creds = p2p_credentials(self.device)
+            except (OSError, subprocess.SubprocessError) as error:
+                return self._send(500, {"error": f"cannot issue credentials: {error}"})
+            return self._send(200, creds)
+
+        if path == "/api/p2p/register":
+            if self.device == LOCAL_DEVICE:
+                return self._send(400, {"error": "phone only"})
+            host = self.client_address[0] if self.client_address else ""
+            if not p2p_register(self.device, host, body.get("port")):
+                return self._send(400, {"error": "bad endpoint"})
+            return self._send(200, {"ok": True})
+
+        if path == "/api/p2p/verify":
+            if self.device == LOCAL_DEVICE:
+                return self._send(400, {"error": "phone only"})
+            peer = p2p_verify(body.get("token"), self.device)
+            if peer is None:
+                return self._send(403, {"error": "invalid token"})
+            return self._send(200, {"ok": True, "from": peer["from"],
+                                    "fromName": peer["fromName"]})
 
         if path == "/api/type":
             text = body.get("text")
@@ -3035,6 +3386,16 @@ class Handler(BaseHTTPRequestHandler):
                 os.unlink(path)
             except OSError:
                 return self._send(500, {"error": "cannot remove"})
+            # Folder sends leave their folders behind; once the last file in a
+            # folder is acknowledged the empty folders should go too.
+            root = os.path.realpath(os.path.join(OUTBOX_ROOT, safe_device_id(self.device)))
+            parent = os.path.dirname(os.path.realpath(path))
+            while parent != root and parent.startswith(root + os.sep):
+                try:
+                    os.rmdir(parent)
+                except OSError:
+                    break
+                parent = os.path.dirname(parent)
             desktop_notify("File delivered to phone", name)
             return self._send(200, {"ok": True})
 
@@ -3445,11 +3806,11 @@ def cmd_send(args):
 
     queued = []
     for source in args.files:
-        if not os.path.isfile(source):
-            print(f"{APP}: not a file: {source}", file=sys.stderr)
+        if not os.path.isfile(source) and not os.path.isdir(source):
+            print(f"{APP}: not a file or folder: {source}", file=sys.stderr)
             continue
         try:
-            queued.append(queue_file(device_id, source))
+            queued.extend(queue_path(device_id, source))
         except OSError as error:
             print(f"{APP}: could not queue {source}: {error}", file=sys.stderr)
     if not queued:
@@ -3467,6 +3828,69 @@ def cmd_send(args):
         subprocess.run([sys.executable, os.path.abspath(__file__), "start"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        start_new_session=True)
+    return 0
+
+
+def local_https_request(method, path, payload=None):
+    """Call this computer's own service with the bar's token, for CLI tools."""
+    import http.client
+    with open(STATE_FILE, encoding="utf-8") as handle:
+        state = json.load(handle)
+    with open(os.path.join(RUNTIME, "token"), encoding="utf-8") as handle:
+        token = handle.read().strip()
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection(
+        state.get("bind") or "127.0.0.1", int(state.get("port") or 8765),
+        context=context, timeout=15)
+    headers = {"X-Token": token}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload)
+        headers["Content-Type"] = "application/json"
+    connection.request(method, path, body=body, headers=headers)
+    response = connection.getresponse()
+    data = response.read()
+    connection.close()
+    try:
+        parsed = json.loads(data or b"{}")
+    except ValueError:
+        parsed = {}
+    return response.status, parsed
+
+
+def cmd_ring(args):
+    """Make one paired phone ring so it can be found."""
+    devices = phone_devices()
+    if not devices:
+        print(f"{APP}: no phone paired yet — start the service and scan its QR", file=sys.stderr)
+        return 1
+    device_id = choose_device(args.device, devices)
+    if device_id is None and args.device:
+        print(f"{APP}: no phone named or identified by '{args.device}'", file=sys.stderr)
+        return 1
+    online = [d for d in devices if d["online"]]
+    if device_id is None and len(devices) == 1:
+        device_id = devices[0]["id"]
+    if device_id is None:
+        device_id = ask_device("Ring which phone?", online or devices)
+        if device_id is None:
+            print(f"{APP}: no phone chosen", file=sys.stderr)
+            return 1
+    if not running_pid():
+        print(f"{APP}: service is not running", file=sys.stderr)
+        return 1
+    try:
+        status, result = local_https_request("POST", "/api/ring", {"device": device_id})
+    except (OSError, ValueError) as error:
+        print(f"{APP}: cannot reach the service: {error}", file=sys.stderr)
+        return 1
+    if status != 200 or not result.get("ok"):
+        print(f"{APP}: could not ring: {result.get('error', status)}", file=sys.stderr)
+        return 1
+    name = next((d["name"] for d in devices if d["id"] == device_id), "phone")
+    print(f"{APP}: ringing {name}")
     return 0
 
 
@@ -3521,6 +3945,9 @@ def main(argv):
     send_parser.add_argument("files", nargs="+")
     send_parser.add_argument("--device", default="",
                              help="phone id or name; asked when several are paired")
+    ring_parser = sub.add_parser("ring")
+    ring_parser.add_argument("--device", default="",
+                             help="phone id or name; asked when several are paired")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "start"):
@@ -3538,6 +3965,8 @@ def main(argv):
         return cmd_pair(args)
     if args.cmd == "send":
         return cmd_send(args)
+    if args.cmd == "ring":
+        return cmd_ring(args)
     parser.print_help()
     return 2
 

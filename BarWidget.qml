@@ -49,7 +49,9 @@ BarWidget {
       // "local" is this computer's own bar client, not a phone.
       if (id === "local") continue
       list.push({ id: id, name: map[id].name || "Phone",
-                  online: map[id].online === true })
+                  online: map[id].online === true,
+                  battery: typeof map[id].battery === "number" ? map[id].battery : -1,
+                  charging: map[id].charging === true })
     }
     list.sort(function (a, b) { return a.name.localeCompare(b.name) })
     return list
@@ -172,6 +174,14 @@ BarWidget {
 
   function toggleNotifications() {
     muteProc.running = true
+  }
+
+  // Ring a phone so it can be found. The CLI does the authenticated request,
+  // so the bar never handles the service token.
+  property string ringTarget: ""
+  function ringPhone(id) {
+    ringTarget = String(id)
+    ringProc.running = true
   }
 
   function toggleMirror() {
@@ -345,6 +355,12 @@ BarWidget {
     command: [root.mirrorBin].concat(root.mirrorArgs)
   }
 
+  // Rings one paired phone; the target is the row whose icon was clicked.
+  Process {
+    id: ringProc
+    command: [root.bin, "ring", "--device", root.ringTarget]
+  }
+
   Timer {
     id: settle
     interval: 700
@@ -451,12 +467,26 @@ BarWidget {
 
             Text {
               textFormat: Text.PlainText
-              text: modelData.name
+              // Battery is shown only while the phone is actually reporting:
+              // an offline phone's last percentage would be misleading.
+              text: modelData.name + (modelData.online && modelData.battery >= 0
+                    ? " · " + modelData.battery + "%" + (modelData.charging ? " \uF0E7" : "")
+                    : "")
               color: root.foreground
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
               font.pixelSize: Style.font.caption
               elide: Text.ElideRight
-              width: parent.width - Style.space(24)
+              width: parent.width - Style.space(7) - Style.space(16)
+                     - (modelData.online ? Style.space(28) + Style.space(8) : 0)
+            }
+
+            GlassIconButton {
+              visible: modelData.online
+              boxSize: Style.space(28)
+              glyphSize: Style.space(14)
+              iconSource: Qt.resolvedUrl("icons/ring.svg")
+              tooltip: "Ring " + modelData.name
+              onClicked: root.ringPhone(modelData.id)
             }
           }
         }
@@ -770,10 +800,12 @@ BarWidget {
     property string iconSource: ""
     property string tooltip: ""
     property bool active: false
+    property real boxSize: Style.space(48)
+    property real glyphSize: Style.space(20)
     signal clicked()
 
-    implicitWidth: Style.space(48)
-    implicitHeight: Style.space(48)
+    implicitWidth: boxSize
+    implicitHeight: boxSize
 
     Rectangle {
       id: surface
@@ -808,8 +840,8 @@ BarWidget {
     Image {
       id: glyph
       anchors.centerIn: parent
-      width: Style.space(20)
-      height: Style.space(20)
+      width: glass.glyphSize
+      height: glass.glyphSize
       source: glass.iconSource
       sourceSize.width: 64
       sourceSize.height: 64
