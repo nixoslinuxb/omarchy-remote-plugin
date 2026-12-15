@@ -28,6 +28,7 @@ PanelWindow {
   property var items: []
   property string token: ""
   property string replyKey: ""
+  property string replyDevice: ""
   property string replyText: ""
   // Address of the running service, read from its state file. The request is
   // made to 127.0.0.1 with curl's --connect-to, so the certificate's
@@ -98,9 +99,12 @@ PanelWindow {
     }
   }
 
-  function sendAction(kind, key, text) {
+  function sendAction(kind, key, text, device) {
     if (!token || !key || !stateBind) return
-    var payload = JSON.stringify({ kind: kind, key: key, text: text || "" })
+    // Key alone is not unique across phones, so the card's device travels with
+    // it and the service routes the reply by (device, key).
+    var payload = JSON.stringify({ kind: kind, key: key, text: text || "",
+                                   device: String(device || "") })
     // Never put the token or the reply text in argv. `curl -H "X-Token: ..."`
     // expands the variable before exec, so the token would still show up in
     // curl's own cmdline; both the header and the body go through 0600 files
@@ -160,15 +164,17 @@ PanelWindow {
     // Reminders and other non-conversation cards have no reply action.
     if (!item || item.canReply !== true) return
     replyKey = String(item.key)
+    replyDevice = String(item.device || "")
     replyText = ""
     Qt.callLater(function () { replyField.forceActiveFocus() })
   }
 
   function finishReply(send) {
     if (send && replyText.trim() !== "") {
-      sendAction("reply", replyKey, replyText)
+      sendAction("reply", replyKey, replyText, replyDevice)
     }
     replyKey = ""
+    replyDevice = ""
     replyText = ""
   }
 
@@ -271,7 +277,8 @@ PanelWindow {
                   verticalPadding: Style.spacing.controlPaddingY
                   tooltipText: "Mark read"
                   visible: card.modelData.canRead === true
-                  onClicked: root.sendAction("read", String(card.modelData.key), "")
+                  onClicked: root.sendAction("read", String(card.modelData.key), "",
+                                           String(card.modelData.device || ""))
                 }
               }
             }
