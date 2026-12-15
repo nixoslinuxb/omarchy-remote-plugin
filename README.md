@@ -67,9 +67,14 @@ the paired connection — no adb, no scrcpy.
 - **Multi-phone**: each phone gets its own token when it pairs, so several
   phones can be paired at once and each one only sees its own clipboard, file
   queue and notification cards. The bar lists who is paired and who is online.
-- **Choosing a phone**: with one phone, *Send to phone* and the paste icon act
-  immediately. With several, Nautilus shows a device submenu and the paste icon
-  opens a short list under the panel.
+  A device id alone is never enough to read or replace another phone's token:
+  re-pairing an existing id requires presenting that device's token, and any
+  other request for the same id is given a new device of its own.
+- **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
+  mirror icon act immediately. With several, Nautilus shows a device submenu,
+  the paste icon opens a short list under the panel, and the mirror icon asks
+  which phone to mirror — one session belongs to one phone for its whole life,
+  so a second phone can neither join another phone's stream nor watch it.
 - **Pairing**: the QR code carries a one-time pairing key (never an API token),
   and each phone trades it for a token of its own. The key is regenerated on
   every start, so only a fresh QR can enrol a new phone — a phone that is
@@ -167,10 +172,17 @@ menu so you pick there.
 ## Security and permissions
 
 - The service binds **only the LAN address**, not every interface, and serves
-  HTTPS with a fresh self-signed certificate and a fresh random token on every
-  start. Restarting the computer therefore requires scanning a new QR code.
+  HTTPS with a fresh self-signed certificate on every start.
+- Pairing uses a one-time key inside the QR code, regenerated on every start, so
+  only a fresh QR can enrol a new phone. The key is traded for a **per-device
+  token**; that token survives restarts, so phones stay paired.
 - All API calls need the token in an `X-Token` header. The token is never accepted
-  from the query string, so it cannot leak into logs.
+  from the query string, so it cannot leak into logs. Every endpoint that reads
+  or writes one phone's data is scoped to that token's device; the bar's own
+  client is a separate local device and cannot be unpaired by a phone.
+- A mirrored screen belongs to the phone it was opened for: video and audio
+  uploads are refused from any other device, and only the viewer on this
+  computer can read the stream or inject input.
 - The phone pins the certificate fingerprint from the QR code; a wrong pin fails
   during the TLS handshake.
 - **Notification access** is granted to the companion app on the phone, not to

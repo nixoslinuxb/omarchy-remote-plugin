@@ -35,6 +35,8 @@ BarWidget {
   // True after this computer's clipboard was handed to the service, so the
   // paste icon can confirm it; reset whenever the panel is opened again.
   property bool clipboardSent: false
+  // Arguments for the next omarchy-mirror run, mainly the chosen phone.
+  property var mirrorArgs: []
   // Bumped only by the refresh button, so the QR image is re-read on demand.
   property int refreshTick: 0
 
@@ -72,17 +74,43 @@ BarWidget {
     clipboardPickerOpen = false
     deliverClipboard()
   }
+
+  // The mirror belongs to exactly one phone for its whole lifetime, so the
+  // target is chosen before it starts and never switched underneath a stream.
+  property string mirrorDevice: ""
+  property bool mirrorPickerOpen: false
+  readonly property var mirrorState: presence.mirror || ({})
+  function mirrorTarget() {
+    if (mirrorDevice !== "" && onlineDevices.some(function (d) { return d.id === mirrorDevice }))
+      return mirrorDevice
+    // One online phone needs no question; several do, because guessing would
+    // open the wrong screen and, worse, hand input to the wrong device.
+    if (onlineDevices.length === 1) return onlineDevices[0].id
+    return ""
+  }
+  function runMirror() {
+    var target = mirrorTarget()
+    mirrorArgs = target === "" ? [] : ["--device", target]
+    mirrorProc.running = true
+  }
+  function pickMirrorDevice(id) {
+    mirrorDevice = String(id)
+    mirrorPickerOpen = false
+    runMirror()
+  }
   readonly property string qrPath: service.qr || ""
   // Hide the pairing code while a phone is actually attached.
-  readonly property bool qrVisible: qrPath !== "" && (!connected || showQr) && !clipboardPickerOpen
+  readonly property bool qrVisible: qrPath !== "" && (!connected || showQr) && !clipboardPickerOpen && !mirrorPickerOpen
 
   onConnectedChanged: if (!connected) showQr = false
   onPopupOpenChanged: {
     if (popupOpen) {
       clipboardSent = false
       clipboardPickerOpen = false
+      mirrorPickerOpen = false
     } else {
       clipboardPickerOpen = false
+      mirrorPickerOpen = false
     }
   }
   readonly property string mutePath: runtime + "/notifications-muted"
@@ -126,6 +154,7 @@ BarWidget {
       // The list lives in the popup, so it has to be on screen: a keybind or a
       // script can call paste with the panel closed.
       if (!popupOpen) open()
+      mirrorPickerOpen = false
       clipboardPickerOpen = !clipboardPickerOpen
       return
     }
@@ -146,7 +175,20 @@ BarWidget {
   }
 
   function toggleMirror() {
-    mirrorProc.running = true
+    // A running session closes on click no matter which phone owns it.
+    if (mirrorState.requested === true) {
+      mirrorArgs = []
+      mirrorProc.running = true
+      return
+    }
+    if (onlineDevices.length > 1) {
+      if (!popupOpen) open()
+      clipboardPickerOpen = false
+      mirrorPickerOpen = !mirrorPickerOpen
+      return
+    }
+    mirrorPickerOpen = false
+    runMirror()
   }
 
   function open() {
@@ -300,7 +342,7 @@ BarWidget {
   // Mirrors the phone into a window and drives it with this keyboard and mouse.
   Process {
     id: mirrorProc
-    command: [root.mirrorBin]
+    command: [root.mirrorBin].concat(root.mirrorArgs)
   }
 
   Timer {
@@ -483,12 +525,68 @@ BarWidget {
         }
       }
 
+      // Which phone the mirror icon should open, shown where the icon is.
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: root.mirrorPickerOpen
+
+        Text {
+          textFormat: Text.PlainText
+          text: "Mirror which phone?"
+          color: root.foreground
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Repeater {
+          model: root.onlineDevices
+
+          Rectangle {
+            required property var modelData
+            width: parent.width
+            height: Style.space(38)
+            radius: Style.space(10)
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b,
+                           mirrorArea.containsMouse ? 0.14 : 0.07)
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.10)
+
+            Text {
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(12)
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(12)
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              elide: Text.ElideRight
+              text: modelData.name
+              color: root.foreground
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            MouseArea {
+              id: mirrorArea
+              anchors.fill: parent
+              hoverEnabled: true
+              cursorShape: Qt.PointingHandCursor
+              onClicked: root.pickMirrorDevice(modelData.id)
+            }
+
+            Behavior on color {
+              ColorAnimation { duration: Style.duration(120); easing.type: Easing.OutCubic }
+            }
+          }
+        }
+      }
+
       PanelSeparator { foreground: root.foreground }
 
       // QR — only while nothing is connected, or when the user asks for it.
       Item {
         width: parent.width
-        visible: root.clipboardPickerOpen ? false
+        visible: root.clipboardPickerOpen || root.mirrorPickerOpen ? false
                  : (root.connected && !root.showQr ? false : true)
         implicitHeight: visible ? Style.space(212) : 0
 

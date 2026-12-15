@@ -664,13 +664,35 @@ def write_devices(devices):
     os.replace(tmp, DEVICES_FILE)
 
 
-def register_device(device_id, name):
-    """Create (or refresh) one device and return its token."""
-    device_id = safe_device_id(device_id)
+def register_device(device_id, name, proof=None):
+    """Create a device, or refresh one the caller can prove it owns.
+
+    A device id is a claim, not a credential: anyone holding the pairing key
+    could otherwise send an existing id and be handed that phone's token, which
+    would let one phone read another's clipboard, files and notifications. So an
+    id that already exists is only reused when the caller presents its current
+    token; otherwise the newcomer gets a distinct id of its own.
+    """
+    requested = safe_device_id(device_id)
     name = (name or "Phone").strip()[:60] or "Phone"
     with DEVICES_LOCK:
         devices = read_devices()
-        entry = devices.get(device_id) or {}
+        device_id = requested
+        entry = devices.get(requested)
+        if entry is not None:
+            stored = (entry.get("token") or "").encode("utf-8", "ignore")
+            presented = (proof or "").encode("utf-8", "ignore")
+            owned = (bool(stored) and len(stored) == len(presented)
+                     and secrets.compare_digest(stored, presented))
+            if not owned:
+                # Same name on purpose: a second phone is a second device, never
+                # a second key to the first one.
+                counter = 2
+                while f"{requested}-{counter}" in devices:
+                    counter += 1
+                device_id = f"{requested}-{counter}"[:64]
+                entry = None
+        entry = entry or {}
         token = entry.get("token") or secrets.token_urlsafe(32)
         devices[device_id] = {
             "name": name,
@@ -678,8 +700,11 @@ def register_device(device_id, name):
             "created": entry.get("created") or int(time.time()),
             "lastSeen": int(time.time()),
         }
+        if device_id != requested:
+            print(f"omarchy-remote: pairing handed out a new id {device_id} "
+                  f"(id {requested} is taken)", flush=True)
         write_devices(devices)
-    return token
+    return device_id, token
 
 
 def device_by_token(token):
@@ -1410,6 +1435,12 @@ class MirrorSession:
         self.input = queue.Queue()
         self.requested = False
         self.streaming = False
+        # Which phone is being mirrored. `target` is who the bar asked for
+        # ("" = whoever answers first); `owner` is who actually streams. Both
+        # exist so a second paired phone can neither watch nor feed someone
+        # else's mirror.
+        self.target = ""
+        self.owner = ""
         self.viewer = None
         self.view_only = False
         self.source = "screen"
@@ -1454,12 +1485,14 @@ class MirrorSession:
         return {"fps": self.fps, "bitrate": self.bitrate, "scale": self.scale}
 
     def start(self, view_only=False, source="screen", fps=None, bitrate=None,
-              scale=None):
+              scale=None, device=""):
         with self.lock:
             if self.requested and self.viewer and self.viewer.poll() is None:
                 return True
             self.view_only = view_only
             self.source = "camera" if source == "camera" else "screen"
+            self.target = str(device or "")
+            self.owner = ""
             try:
                 if fps:
                     self.fps = max(15, min(120, int(fps)))
@@ -1540,6 +1573,8 @@ class MirrorSession:
         with self.lock:
             self.requested = False
             self.streaming = False
+            self.target = ""
+            self.owner = ""
             self.generation += 1
             viewer, self.viewer = self.viewer, None
         if viewer is not None and viewer.poll() is None:
@@ -1628,8 +1663,30 @@ class MirrorSession:
             self.audio_epoch += 1
             self.drain("audio")
 
-    def state(self):
-        return {"requested": self.requested,
+    def claim(self, device_id):
+        """True when this device may stream the current session.
+
+        An empty target accepts the first phone that answers; once owned, any
+        other device is refused, so a second paired phone cannot attach to a
+        mirror it was not asked for.
+        """
+        with self.lock:
+            if not self.requested:
+                return False
+            if self.target and device_id != self.target:
+                return False
+            if self.owner and self.owner != device_id:
+                return False
+            self.owner = device_id
+            return True
+
+    def state(self, device_id=None):
+        requested = self.requested
+        if device_id is not None and self.target:
+            # A phone that was not chosen must not see "the computer wants your
+            # screen" and start streaming anyway.
+            requested = requested and self.target == device_id
+        return {"requested": requested,
                 "streaming": self.streaming,
                 "viewOnly": self.view_only,
                 "info": self.info,
@@ -1637,24 +1694,35 @@ class MirrorSession:
                 "fps": self.fps,
                 "bitrate": self.bitrate,
                 "scale": self.scale,
+                "target": self.target,
+                "owner": self.owner,
                 "videoEpoch": self.video_epoch,
                 "audioEpoch": self.audio_epoch,
                 "stats": self.stats,
-                "control": MirrorControl.available()}
+                "control": MirrorControl.available(self.owner or self.target)}
 
 
 class MirrorControl:
-    """Whether the phone reports its accessibility service is on."""
+    """Whether a phone reports its accessibility service is on.
 
-    flag = False
+    Kept per device: with several phones paired, the one that cannot inject
+    input must not make the viewer think the mirror is controllable.
+    """
+
+    flags = {}
+    lock = threading.Lock()
 
     @classmethod
-    def set(cls, value):
-        cls.flag = bool(value)
+    def set(cls, device_id, value):
+        with cls.lock:
+            cls.flags[device_id or ""] = bool(value)
 
     @classmethod
-    def available(cls):
-        return cls.flag
+    def available(cls, device_id=None):
+        with cls.lock:
+            if device_id is None:
+                return any(cls.flags.values())
+            return cls.flags.get(device_id or "", False)
 
 
 MIRROR = MirrorSession()
@@ -1685,7 +1753,10 @@ def presence_writer():
                                   "online": now - last <= DEVICE_ONLINE_SECONDS}
         payload = {"lastClient": int(Config.last_client),
                    "running": True,
-                   "devices": devices}
+                   "devices": devices,
+                   # The bar decides which phone a mirror click means from this:
+                   # who the session is aimed at and who is actually streaming.
+                   "mirror": MIRROR.state()}
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as handle:
@@ -1888,10 +1959,18 @@ class Handler(BaseHTTPRequestHandler):
                      "deviceName": (read_devices().get(self.device) or {}).get("name", ""),
                      "notificationsMuted": notifications_muted(),
                      "disconnected": os.path.exists(DISCONNECT_FILE),
-                     "mirror": MIRROR.state(),
+                     # The local bar owns the session and always sees its true
+                     # state; a phone only sees a session addressed to it, so a
+                     # second paired phone never starts streaming uninvited.
+                     "mirror": MIRROR.state(None if self.device == LOCAL_DEVICE
+                                            else self.device),
                      # The phone reports whether its accessibility service is
                      # on, so the mirror window can say why input does nothing.
-                     "mirrorControl": MirrorControl.available(),
+                     # A phone hears its own capability; the bar hears the
+                     # capability of the phone the session belongs to.
+                     "mirrorControl": MirrorControl.available(
+                         self.device if self.device != LOCAL_DEVICE
+                         else (MIRROR.owner or MIRROR.target or "")),
                      "notifications": [] if notifications_muted() else read_notifications()}
             return self._send(200, state)
         if path == "/api/art":
@@ -1934,16 +2013,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/mirror/video":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
+            # These are the viewer's reads. A paired phone holds a valid token
+            # too, so without this check one phone could watch another's screen.
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "viewer only"})
             return self._mirror_video_out()
 
         if path == "/api/mirror/audio":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "viewer only"})
             return self._mirror_audio_out()
 
         if path == "/api/mirror/input":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
+            # This side of the stream is the phone, not the viewer: it may only
+            # attach to a session that was asked of it.
+            if not MIRROR.claim(self.device):
+                return self._send(409, {"error": "not this device's mirror"})
             return self._mirror_input_out()
 
         # Unknown path, never authenticated: do not keep the connection open.
@@ -2027,9 +2116,11 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
             return self._send(401, {"error": "unauthorized"})
 
-        device_id = safe_device_id(body.get("id"))
         name = str(body.get("name") or "Phone")
-        token = register_device(device_id, name)
+        # A token in the body proves the caller already owns the id it claims;
+        # without it the id is only a wish and may be reassigned.
+        proof = str(body.get("token") or "")
+        device_id, token = register_device(body.get("id"), name, proof=proof)
         PAIR_ATTEMPTS.pop(peer, None)
         print(f"omarchy-remote: paired {name} ({device_id})", flush=True)
         return self._send(200, {"ok": True, "deviceId": device_id, "token": token,
@@ -2297,14 +2388,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._upload(query)
 
         # The phone streams its screen here; the body is one JSON header line
-        # followed by Annex-B H.264, with no length up front.
+        # followed by Annex-B H.264, with no length up front. A paired phone
+        # that is not the session's target is refused before any bytes are read.
         if path == "/api/mirror/video":
+            if not MIRROR.claim(self.device):
+                return self._send(409, {"error": "not this device's mirror"})
             return self._mirror_video_in()
 
         # The phone's audio track: one JSON header line, then raw AAC/Opus
         # frames, delivered on its own connection so a video stall never
-        # starves the sound.
+        # starves the sound. Same ownership rule as the video stream.
         if path == "/api/mirror/audio":
+            if not MIRROR.claim(self.device):
+                return self._send(409, {"error": "not this device's mirror"})
             return self._mirror_audio_in()
 
         # The viewer queues one input event; the phone picks them up from the
@@ -2316,6 +2412,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "bad request"})
             if not MIRROR.requested:
                 return self._send(409, {"error": "no mirror session"})
+            # Input is injected on the phone by the viewer, never by a phone.
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "viewer only"})
             MIRROR.push_input(body)
             return self._send(200, {"ok": True})
 
@@ -2432,7 +2531,8 @@ class Handler(BaseHTTPRequestHandler):
                                   source=str(body.get("source") or "screen"),
                                   fps=body.get("fps"),
                                   bitrate=body.get("bitrate"),
-                                  scale=body.get("scale"))
+                                  scale=body.get("scale"),
+                                  device=str(body.get("device") or ""))
                 return self._send(200 if ok else 500, {"ok": ok, "mirror": MIRROR.state()})
             if action == "source":
                 ok = MIRROR.switch_source(str(body.get("source") or "screen"),
@@ -2440,6 +2540,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200 if ok else 500,
                                   {"ok": ok, "mirror": MIRROR.state()})
             if action == "stop":
+                # The bar may end any session; a phone may only end its own.
+                if self.device != LOCAL_DEVICE and MIRROR.owner not in ("", self.device):
+                    return self._send(403, {"error": "not this device's mirror"})
                 MIRROR.stop()
                 return self._send(200, {"ok": True, "mirror": MIRROR.state()})
             if action == "keyframe":
@@ -2450,7 +2553,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, {"ok": True})
             if action == "control":
                 # The phone reports whether its accessibility service is on.
-                MirrorControl.set(body.get("available"))
+                # Only the phone the session is aimed at may speak for it.
+                if not (MIRROR.target in ("", self.device)
+                        and MIRROR.owner in ("", self.device)):
+                    return self._send(403, {"error": "not this device's mirror"})
+                MirrorControl.set(self.device, body.get("available"))
                 return self._send(200, {"ok": True})
             return self._send(400, {"error": "unknown action"})
 
@@ -2458,6 +2565,10 @@ class Handler(BaseHTTPRequestHandler):
             # One phone forgets this computer. The service keeps serving the
             # others, so unpairing a lost phone no longer disconnects the rest.
             device_id = self.device
+            # This computer's own bar client is not a phone and must never be
+            # dropped, or the bar would lose the token it authenticates with.
+            if device_id == LOCAL_DEVICE:
+                return self._send(400, {"error": "cannot unpair the local client"})
             with DEVICES_LOCK:
                 devices = read_devices()
                 devices.pop(device_id, None)
@@ -2469,6 +2580,11 @@ class Handler(BaseHTTPRequestHandler):
                     os.unlink(leftover)
                 except OSError:
                     pass
+            # Files queued for a device that no longer exists would otherwise
+            # sit in the state directory forever.
+            outbox = os.path.join(OUTBOX_ROOT, device_id)
+            if os.path.isdir(outbox) and os.path.dirname(outbox) == OUTBOX_ROOT:
+                shutil.rmtree(outbox, ignore_errors=True)
             rebuild_merged_notifications()
             print(f"omarchy-remote: unpaired {device_id}", flush=True)
             return self._send(200, {"ok": True})
@@ -2752,7 +2868,9 @@ def serve(bind, port):
     Config.fingerprint = make_cert()
     # A stable token for this computer's own bar; it must survive restarts so the
     # widget never has to re-authenticate.
-    local_token = register_device(LOCAL_DEVICE, "This computer")
+    local_entry = read_devices().get(LOCAL_DEVICE) or {}
+    _, local_token = register_device(LOCAL_DEVICE, "This computer",
+                                     proof=local_entry.get("token"))
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(CERT_FILE, KEY_FILE)

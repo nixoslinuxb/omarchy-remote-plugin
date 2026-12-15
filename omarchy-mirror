@@ -78,6 +78,8 @@ def main():
                         help="video bitrate in bits/s (default 16 Mbit/s)")
     parser.add_argument("--scale", type=int, default=0,
                         help="decode width in pixels (480-1440, default 720)")
+    parser.add_argument("--device", default="",
+                        help="id of the phone to mirror (default: whichever answers)")
     args = parser.parse_args()
 
     if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
@@ -98,6 +100,8 @@ def main():
 
         payload = {"action": "start", "viewOnly": bool(args.view),
                    "source": "camera" if args.camera else "screen"}
+        if args.device:
+            payload["device"] = args.device
         if args.fps:
             payload["fps"] = args.fps
         if args.bitrate:
