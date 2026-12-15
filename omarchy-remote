@@ -577,7 +577,14 @@ OUTBOX_MAX_ITEMS = 200                           # files queued per recipient
 OUTBOX_LIST_LIMIT = 500                          # entries listed in one poll
 CLIPBOARD_PENDING_MAX = 5                        # offers kept per recipient
 CLIPBOARD_PENDING_BYTES = 512 * 1024             # text cap per offer
+# Quota is checked and reserved under this lock, but the lock is never held while
+# a request body is being read: one slow or stalled upload must not stall every
+# other phone's share. In-flight reservations live in RELAY_RESERVED until the
+# upload publishes or fails.
 RELAY_LOCK = threading.Lock()
+RELAY_RESERVED = {}
+RELAY_UPLOAD_DEADLINE = 600     # seconds for a whole relayed upload
+RELAY_READ_TIMEOUT = 30         # per-read socket timeout while streaming
 CLIPBOARD_PENDING_LOCK = threading.Lock()
 
 
@@ -1362,6 +1369,42 @@ def outbox_usage(device_id):
     except OSError:
         return 0, 0
     return count, total
+
+
+def relay_reserve(device_id, length):
+    """Reserve room for one relayed file; returns "ok", "too_large" or "full".
+
+    The lock only covers the size check and the bookkeeping, never the network
+    read, so concurrent uploads reserve against each other without blocking
+    each other for the length of a transfer.
+    """
+    with RELAY_LOCK:
+        if length > RELAY_MAX_FILE_BYTES:
+            return "too_large"
+        count, used = outbox_usage(device_id)
+        reserved_bytes, reserved_items = RELAY_RESERVED.get(device_id, (0, 0))
+        if (count + reserved_items >= OUTBOX_MAX_ITEMS
+                or used + reserved_bytes + length > OUTBOX_MAX_BYTES):
+            return "full"
+        RELAY_RESERVED[device_id] = (reserved_bytes + length, reserved_items + 1)
+        return "ok"
+
+
+def relay_release(device_id, length):
+    """Give back one relay reservation; safe to call on every exit path.
+
+    The reservation only stands in for the file while it is in flight. Once it
+    is published the file itself is what outbox_usage counts, so the
+    reservation is dropped whether the upload succeeded or failed.
+    """
+    with RELAY_LOCK:
+        reserved_bytes, reserved_items = RELAY_RESERVED.get(device_id, (0, 0))
+        reserved_items = max(0, reserved_items - 1)
+        reserved_bytes = max(0, reserved_bytes - length)
+        if reserved_items or reserved_bytes:
+            RELAY_RESERVED[device_id] = (reserved_bytes, reserved_items)
+        else:
+            RELAY_RESERVED.pop(device_id, None)
 
 
 def outbox_items(device_id):
@@ -2538,29 +2581,39 @@ class Handler(BaseHTTPRequestHandler):
         The computer is only a relay here and the recipient may be offline for
         days, so per-file size and per-recipient queue limits keep one phone
         from filling this computer's disk or making the recipient's poll
-        expensive. The lock makes the usage check and the publish one step, so
-        two parallel uploads cannot both slip under the quota.
+        expensive. Quota is reserved under a short lock before reading starts
+        and released on every exit; the lock is never held across the network
+        read, so a stalled upload blocks nobody else's share. The whole upload
+        has an absolute deadline on top of the per-read timeout, so trickling
+        bytes cannot keep a worker forever.
         """
+        verdict = relay_reserve(relay, length)
+        if verdict == "too_large":
+            self.close_connection = True
+            return self._send(413, {
+                "error": "file is too large for phone-to-phone sharing"})
+        if verdict == "full":
+            self.close_connection = True
+            return self._send(507, {"error": "that phone's queue is full"})
+
         directory = device_outbox(relay)
-        with RELAY_LOCK:
-            if length > RELAY_MAX_FILE_BYTES:
-                # The body was not read; never reuse the connection after it.
-                self.close_connection = True
-                return self._send(413, {
-                    "error": "file is too large for phone-to-phone sharing"})
-            count, used = outbox_usage(relay)
-            if count >= OUTBOX_MAX_ITEMS or used + length > OUTBOX_MAX_BYTES:
-                self.close_connection = True
-                return self._send(507, {"error": "that phone's queue is full"})
+        target = None
+        queued = None
+        try:
             try:
                 target_fd, target = tempfile.mkstemp(prefix=".incoming-", dir=directory)
             except OSError as error:
                 return self._send(500, {"error": f"cannot create file: {error}"})
+            deadline = time.monotonic() + RELAY_UPLOAD_DEADLINE
             written = 0
             try:
                 with os.fdopen(target_fd, "wb") as handle:
                     remaining = length
                     while remaining > 0:
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise TimeoutError("upload deadline passed")
+                        self.connection.settimeout(min(RELAY_READ_TIMEOUT, left))
                         chunk = self.rfile.read(min(65536, remaining))
                         if not chunk:
                             break
@@ -2570,31 +2623,31 @@ class Handler(BaseHTTPRequestHandler):
                     if remaining > 0:
                         raise OSError("truncated upload")
                 os.chmod(target, 0o600)
+            except TimeoutError:
+                self.close_connection = True
+                return self._send(408, {"error": "upload took too long"})
             except OSError as error:
-                try:
-                    os.unlink(target)
-                except OSError:
-                    pass
+                # The body may be partly unread; never parse another request
+                # from this connection.
+                self.close_connection = True
                 return self._send(500, {"error": f"write failed: {error.strerror}"})
             if written == 0:
-                try:
-                    os.unlink(target)
-                except OSError:
-                    pass
                 return self._send(400, {"error": "empty body"})
             try:
                 queued = publish_outbox_temp(directory, target, name)
             except OSError as error:
                 return self._send(500, {"error": f"cannot queue file: {error}"})
-            finally:
+            print(f"omarchy-remote: file {self.device} -> {relay}: {queued} "
+                  f"({written} bytes)", flush=True)
+            return self._send(200, {"ok": True, "bytes": written,
+                                    "name": queued, "device": relay})
+        finally:
+            relay_release(relay, length)
+            if target is not None:
                 try:
                     os.unlink(target)
                 except OSError:
                     pass
-        print(f"omarchy-remote: file {self.device} -> {relay}: {queued} "
-              f"({written} bytes)", flush=True)
-        return self._send(200, {"ok": True, "bytes": written,
-                                "name": queued, "device": relay})
 
     def do_POST(self):
         from urllib.parse import urlparse, unquote
