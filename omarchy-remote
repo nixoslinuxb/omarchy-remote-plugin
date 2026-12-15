@@ -686,11 +686,19 @@ def register_device(device_id, name, proof=None):
                      and secrets.compare_digest(stored, presented))
             if not owned:
                 # Same name on purpose: a second phone is a second device, never
-                # a second key to the first one.
+                # a second key to the first one. Check uniqueness *after* the
+                # length cap: a 64-character id plus a suffix used to truncate
+                # back to an id that already existed, and writing it would have
+                # replaced that phone's token with ours.
                 counter = 2
-                while f"{requested}-{counter}" in devices:
+                while True:
+                    suffix = f"-{counter}"
+                    base = requested[:max(1, 64 - len(suffix))]
+                    candidate = base + suffix
+                    if candidate not in devices and candidate != requested:
+                        break
                     counter += 1
-                device_id = f"{requested}-{counter}"[:64]
+                device_id = candidate
                 entry = None
         entry = entry or {}
         token = entry.get("token") or secrets.token_urlsafe(32)
@@ -1971,7 +1979,11 @@ class Handler(BaseHTTPRequestHandler):
                      "mirrorControl": MirrorControl.available(
                          self.device if self.device != LOCAL_DEVICE
                          else (MIRROR.owner or MIRROR.target or "")),
-                     "notifications": [] if notifications_muted() else read_notifications()}
+                     # The bar draws one merged deck; a phone only ever sees
+                     # the cards it pushed.
+                     "notifications": [] if notifications_muted()
+                     else (read_notifications() if self.device == LOCAL_DEVICE
+                           else read_device_notifications(self.device))}
             return self._send(200, state)
         if path == "/api/art":
             if not self._require_auth(query):
@@ -2526,6 +2538,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/mirror":
             action = str(body.get("action") or "")
+            # Starting a session and steering its capture belong to the viewer
+            # on this computer. A paired phone reports its own capability and
+            # ends a session it owns; it cannot start or retarget one.
+            if action in ("start", "source", "keyframe") and self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "viewer only"})
             if action == "start":
                 ok = MIRROR.start(view_only=bool(body.get("viewOnly")),
                                   source=str(body.get("source") or "screen"),
@@ -2667,6 +2684,9 @@ class Handler(BaseHTTPRequestHandler):
             owner = notification_owner(key)
             if owner is None:
                 return self._send(404, {"error": "notification gone"})
+            # The bar may answer any card; a phone may only answer its own.
+            if self.device != LOCAL_DEVICE and owner != self.device:
+                return self._send(403, {"error": "not this device's notification"})
             action = {"kind": kind, "key": key, "text": text,
                       "time": int(time.time())}
             push_action(action, owner)
