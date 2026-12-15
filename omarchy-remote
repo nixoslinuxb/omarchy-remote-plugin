@@ -565,7 +565,20 @@ OUTBOX_ROOT = os.path.join(os.environ.get("XDG_STATE_HOME",
                            "omarchy-remote", "outbox")
 OUTBOX_DIR = OUTBOX_ROOT  # kept for the migration path and old call sites
 CLIPBOARD_ROOT = os.path.join(RUNTIME, "clipboard-out")
+CLIPBOARD_PENDING = os.path.join(RUNTIME, "clipboard-pending")
 CLIPBOARD_OUT = os.path.join(RUNTIME, "clipboard-out.txt")  # legacy single file
+# Phone-to-phone sharing is bounded. A sender must not be able to fill this
+# computer's disk while the recipient is offline, and the recipient's poll must
+# not have to list an unbounded directory. Files the computer itself queues for
+# a phone (bar paste icon, file manager, `omarchy-remote send`) stay unlimited.
+RELAY_MAX_FILE_BYTES = 1024 * 1024 * 1024       # 1 GiB per relayed file
+OUTBOX_MAX_BYTES = 2 * 1024 * 1024 * 1024       # 2 GiB queued per recipient
+OUTBOX_MAX_ITEMS = 200                           # files queued per recipient
+OUTBOX_LIST_LIMIT = 500                          # entries listed in one poll
+CLIPBOARD_PENDING_MAX = 5                        # offers kept per recipient
+CLIPBOARD_PENDING_BYTES = 512 * 1024             # text cap per offer
+RELAY_LOCK = threading.Lock()
+CLIPBOARD_PENDING_LOCK = threading.Lock()
 
 
 def device_outbox(device_id):
@@ -1240,30 +1253,80 @@ def clipboard_out_state(device_id):
         return {"id": 0, "text": ""}
 
 
-def write_device_clipboard(device_id, text):
-    """Queue clipboard text for one phone the way the bar's paste icon does.
+def clipboard_pending_file(device_id):
+    return os.path.join(CLIPBOARD_PENDING, safe_device_id(device_id) + ".json")
 
-    Another phone asking to share its clipboard uses this; the target collects
-    it from /api/clipboard/out on its next poll. Written to a temp file and
-    renamed, so a poll never reads half the text.
-    """
-    os.makedirs(CLIPBOARD_ROOT, mode=0o700, exist_ok=True)
-    path = device_clipboard(device_id)
-    temporary = os.path.join(
-        CLIPBOARD_ROOT,
-        f".{safe_device_id(device_id)}.{os.getpid()}.{secrets.token_hex(4)}")
+
+def read_pending_clipboards(device_id):
     try:
-        with open(temporary, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        os.chmod(temporary, 0o600)
-        os.replace(temporary, path)
-        return True
-    except OSError:
+        with open(clipboard_pending_file(device_id), encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def queue_pending_clipboard(target, sender, text):
+    """Offer clipboard text to another phone; it is applied only if accepted.
+
+    clipboard-out stays reserved for the bar's paste icon, which the computer's
+    own user pressed. A phone's share waits here instead, so the recipient sees
+    who sent it and decides; a sender cannot replace the recipient's clipboard
+    silently. The newest offers win when the queue is full.
+    """
+    os.makedirs(CLIPBOARD_PENDING, mode=0o700, exist_ok=True)
+    names = {d["id"]: d["name"] for d in phone_devices()}
+    clipped = text.encode("utf-8")[:CLIPBOARD_PENDING_BYTES].decode("utf-8", "ignore")
+    entry = {"id": secrets.token_urlsafe(12), "from": sender,
+             "fromName": names.get(sender, "Phone"),
+             "text": clipped, "time": int(time.time())}
+    with CLIPBOARD_PENDING_LOCK:
+        items = read_pending_clipboards(target)
+        items.append(entry)
+        items = items[-CLIPBOARD_PENDING_MAX:]
+        path = clipboard_pending_file(target)
+        temporary = path + ".tmp"
         try:
-            os.unlink(temporary)
+            with open(temporary, "w", encoding="utf-8") as handle:
+                json.dump(items, handle)
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, path)
+            return True
         except OSError:
-            pass
-        return False
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+            return False
+
+
+def resolve_pending_clipboard(device_id, item_id, accept):
+    """Drop one offered clipboard after the recipient accepted or declined."""
+    with CLIPBOARD_PENDING_LOCK:
+        items = read_pending_clipboards(device_id)
+        remaining = [i for i in items if i.get("id") != item_id]
+        if len(remaining) == len(items):
+            return False
+        path = clipboard_pending_file(device_id)
+        if remaining:
+            temporary = path + ".tmp"
+            try:
+                with open(temporary, "w", encoding="utf-8") as handle:
+                    json.dump(remaining, handle)
+                os.chmod(temporary, 0o600)
+                os.replace(temporary, path)
+            except OSError:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                return False
+        else:
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+        return True
 
 
 def relay_phone(device_id, sender):
@@ -1279,22 +1342,51 @@ def relay_phone(device_id, sender):
     return device_id if device_id in read_devices() else None
 
 
+def outbox_usage(device_id):
+    """How many files and bytes are already queued for one phone."""
+    count = 0
+    total = 0
+    directory = os.path.join(OUTBOX_ROOT, safe_device_id(device_id))
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                try:
+                    if entry.is_symlink() or not entry.is_file(follow_symlinks=False):
+                        continue
+                    total += entry.stat(follow_symlinks=False).st_size
+                    count += 1
+                except OSError:
+                    continue
+    except OSError:
+        return 0, 0
+    return count, total
+
+
 def outbox_items(device_id):
     items = []
     directory = device_outbox(device_id)
     try:
-        names = sorted(os.listdir(directory))
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    size = entry.stat(follow_symlinks=False).st_size
+                except OSError:
+                    continue
+                items.append({"id": entry.name, "name": entry.name, "size": size})
+                # Bounded so one busy queue cannot turn a one-second poll into
+                # an unbounded directory walk. Anything left is listed on the
+                # next poll after these are acknowledged.
+                if len(items) >= OUTBOX_LIST_LIMIT:
+                    break
     except OSError:
         return items
-    for name in names:
-        path = os.path.join(directory, name)
-        if os.path.islink(path) or not os.path.isfile(path) or name.startswith("."):
-            continue
-        try:
-            size = os.stat(path).st_size
-        except OSError:
-            continue
-        items.append({"id": name, "name": name, "size": size})
+    items.sort(key=lambda item: item["id"])
     return items
 
 
@@ -2059,6 +2151,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(401, {"error": "unauthorized"})
             return self._send(200, clipboard_out_state(self.device))
 
+        if path == "/api/clipboard/pending":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._send(200, {"items": read_pending_clipboards(self.device)})
+
         if path == "/api/outbox":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
@@ -2389,26 +2486,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": "empty body"})
 
         # A phone may share a file with another paired phone. The bytes land in
-        # that phone's outbox (staged as a hidden temp, then linked into place)
-        # instead of this computer's Documents folder.
+        # that phone's outbox instead of this computer's Documents folder.
         relay_name = query.get("device", [""])[0]
-        relay = None
         if relay_name:
             relay = relay_phone(relay_name, self.device)
             if relay is None:
                 return self._send(404, {"error": "unknown device"})
+            return self._relay_upload(relay, name, length)
 
-        if relay is not None:
-            directory = device_outbox(relay)
-            try:
-                target_fd, target = tempfile.mkstemp(prefix=".incoming-", dir=directory)
-            except OSError as error:
-                return self._send(500, {"error": f"cannot create file: {error}"})
-        else:
-            try:
-                target, target_fd = upload_target(name)
-            except OSError as error:
-                return self._send(500, {"error": f"cannot create file: {error}"})
+        try:
+            target, target_fd = upload_target(name)
+        except OSError as error:
+            return self._send(500, {"error": f"cannot create file: {error}"})
         written = 0
         try:
             with os.fdopen(target_fd, "wb") as handle:
@@ -2440,7 +2529,59 @@ class Handler(BaseHTTPRequestHandler):
             os.chmod(target, 0o600)
         except OSError:
             pass
-        if relay is not None:
+        return self._send(200, {"ok": True, "path": target,
+                                "bytes": written, "name": os.path.basename(target)})
+
+    def _relay_upload(self, relay, name, length):
+        """Stream a phone's file into another phone's outbox, within quota.
+
+        The computer is only a relay here and the recipient may be offline for
+        days, so per-file size and per-recipient queue limits keep one phone
+        from filling this computer's disk or making the recipient's poll
+        expensive. The lock makes the usage check and the publish one step, so
+        two parallel uploads cannot both slip under the quota.
+        """
+        directory = device_outbox(relay)
+        with RELAY_LOCK:
+            if length > RELAY_MAX_FILE_BYTES:
+                # The body was not read; never reuse the connection after it.
+                self.close_connection = True
+                return self._send(413, {
+                    "error": "file is too large for phone-to-phone sharing"})
+            count, used = outbox_usage(relay)
+            if count >= OUTBOX_MAX_ITEMS or used + length > OUTBOX_MAX_BYTES:
+                self.close_connection = True
+                return self._send(507, {"error": "that phone's queue is full"})
+            try:
+                target_fd, target = tempfile.mkstemp(prefix=".incoming-", dir=directory)
+            except OSError as error:
+                return self._send(500, {"error": f"cannot create file: {error}"})
+            written = 0
+            try:
+                with os.fdopen(target_fd, "wb") as handle:
+                    remaining = length
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        written += len(chunk)
+                        remaining -= len(chunk)
+                    if remaining > 0:
+                        raise OSError("truncated upload")
+                os.chmod(target, 0o600)
+            except OSError as error:
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+                return self._send(500, {"error": f"write failed: {error.strerror}"})
+            if written == 0:
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+                return self._send(400, {"error": "empty body"})
             try:
                 queued = publish_outbox_temp(directory, target, name)
             except OSError as error:
@@ -2450,12 +2591,10 @@ class Handler(BaseHTTPRequestHandler):
                     os.unlink(target)
                 except OSError:
                     pass
-            print(f"omarchy-remote: file {self.device} -> {relay}: {queued} "
-                  f"({written} bytes)", flush=True)
-            return self._send(200, {"ok": True, "bytes": written,
-                                    "name": queued, "device": relay})
-        return self._send(200, {"ok": True, "path": target,
-                                "bytes": written, "name": os.path.basename(target)})
+        print(f"omarchy-remote: file {self.device} -> {relay}: {queued} "
+              f"({written} bytes)", flush=True)
+        return self._send(200, {"ok": True, "bytes": written,
+                                "name": queued, "device": relay})
 
     def do_POST(self):
         from urllib.parse import urlparse, unquote
@@ -2527,16 +2666,33 @@ class Handler(BaseHTTPRequestHandler):
                 target = relay_phone(target_name, self.device)
                 if target is None:
                     return self._send(404, {"error": "unknown device"})
-                if not write_device_clipboard(target, text):
+                # An offer, not a write: the recipient's phone shows who sent it
+                # and applies the text to its clipboard only when accepted.
+                if not queue_pending_clipboard(target, self.device, text):
                     return self._send(500, {"error": "clipboard queue unavailable"})
-                print(f"omarchy-remote: clipboard {self.device} -> {target}, "
+                print(f"omarchy-remote: clipboard offer {self.device} -> {target}, "
                       f"{len(text)} chars", flush=True)
-                return self._send(200, {"ok": True, "chars": len(text), "device": target})
+                return self._send(200, {"ok": True, "chars": len(text),
+                                        "device": target, "pending": True})
             if not set_clipboard(text):
                 return self._send(500, {"error": "clipboard unavailable"})
             # Length only: the text itself stays out of the log.
             print(f"omarchy-remote: clipboard in, {len(text)} chars", flush=True)
             return self._send(200, {"ok": True, "chars": len(text)})
+
+        if path == "/api/clipboard/pending":
+            item_id = body.get("id")
+            action = body.get("action")
+            if (not isinstance(item_id, str) or not item_id
+                    or action not in ("accept", "decline")):
+                return self._send(400, {"error": "bad action"})
+            if self.device == LOCAL_DEVICE:
+                return self._send(400, {"error": "no pending clipboard for this client"})
+            if not resolve_pending_clipboard(self.device, item_id, action == "accept"):
+                return self._send(404, {"error": "offer gone"})
+            print(f"omarchy-remote: clipboard offer {action}ed by {self.device}",
+                  flush=True)
+            return self._send(200, {"ok": True, "accepted": action == "accept"})
 
         if path == "/api/type":
             text = body.get("text")
@@ -2681,7 +2837,8 @@ class Handler(BaseHTTPRequestHandler):
                 write_devices(devices)
             for leftover in (device_notifications_file(device_id),
                              device_actions_file(device_id),
-                             device_clipboard(device_id)):
+                             device_clipboard(device_id),
+                             clipboard_pending_file(device_id)):
                 try:
                     os.unlink(leftover)
                 except OSError:
@@ -3185,6 +3342,12 @@ def cmd_stop(_args):
     for name in (os.listdir(CLIPBOARD_ROOT) if os.path.isdir(CLIPBOARD_ROOT) else []):
         try:
             os.unlink(os.path.join(CLIPBOARD_ROOT, name))
+        except OSError:
+            pass
+    for name in (os.listdir(CLIPBOARD_PENDING)
+                 if os.path.isdir(CLIPBOARD_PENDING) else []):
+        try:
+            os.unlink(os.path.join(CLIPBOARD_PENDING, name))
         except OSError:
             pass
     release_pointer()
