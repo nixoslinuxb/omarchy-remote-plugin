@@ -669,37 +669,42 @@ def register_device(device_id, name, proof=None):
 
     A device id is a claim, not a credential: anyone holding the pairing key
     could otherwise send an existing id and be handed that phone's token, which
-    would let one phone read another's clipboard, files and notifications. So an
-    id that already exists is only reused when the caller presents its current
-    token; otherwise the newcomer gets a distinct id of its own.
+    would let one phone read another's clipboard, files and notifications. A
+    presented token is therefore the real identity: it resolves to the device
+    that owns it. Only when there is no such token does the claimed id matter,
+    and then it is reused only if it is free.
     """
     requested = safe_device_id(device_id)
     name = (name or "Phone").strip()[:60] or "Phone"
     with DEVICES_LOCK:
         devices = read_devices()
-        device_id = requested
-        entry = devices.get(requested)
-        if entry is not None:
-            stored = (entry.get("token") or "").encode("utf-8", "ignore")
-            presented = (proof or "").encode("utf-8", "ignore")
-            owned = (bool(stored) and len(stored) == len(presented)
-                     and secrets.compare_digest(stored, presented))
-            if not owned:
-                # Same name on purpose: a second phone is a second device, never
-                # a second key to the first one. Check uniqueness *after* the
-                # length cap: a 64-character id plus a suffix used to truncate
-                # back to an id that already existed, and writing it would have
-                # replaced that phone's token with ours.
-                counter = 2
-                while True:
-                    suffix = f"-{counter}"
-                    base = requested[:max(1, 64 - len(suffix))]
-                    candidate = base + suffix
-                    if candidate not in devices and candidate != requested:
-                        break
-                    counter += 1
-                device_id = candidate
-                entry = None
+        presented = (proof or "").encode("utf-8", "ignore")
+        owner_id = None
+        if presented:
+            for candidate_id, candidate in devices.items():
+                stored = (candidate.get("token") or "").encode("utf-8", "ignore")
+                if (stored and len(stored) == len(presented)
+                        and secrets.compare_digest(stored, presented)):
+                    owner_id = candidate_id
+                    break
+        device_id = owner_id or requested
+        entry = devices.get(device_id)
+        if entry is not None and owner_id is None:
+            # The id is taken by another phone. Same name on purpose: a second
+            # phone is a second device, never a second key to the first one.
+            # Check uniqueness *after* the length cap: a 64-character id plus a
+            # suffix used to truncate back onto an existing id, and writing it
+            # would have replaced that phone's token with ours.
+            counter = 2
+            while True:
+                suffix = f"-{counter}"
+                base = requested[:max(1, 64 - len(suffix))]
+                candidate = base + suffix
+                if candidate not in devices and candidate != requested:
+                    break
+                counter += 1
+            device_id = candidate
+            entry = None
         entry = entry or {}
         token = entry.get("token") or secrets.token_urlsafe(32)
         devices[device_id] = {

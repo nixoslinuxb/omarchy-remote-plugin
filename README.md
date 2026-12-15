@@ -68,8 +68,10 @@ the paired connection — no adb, no scrcpy.
   phones can be paired at once and each one only sees its own clipboard, file
   queue and notification cards. The bar lists who is paired and who is online.
   A device id alone is never enough to read or replace another phone's token:
-  re-pairing an existing id requires presenting that device's token, and any
-  other request for the same id is given a new device of its own.
+  a presented token identifies its own device, whoever's id was claimed, and a
+  request without one gets a fresh id of its own. A phone that drops back to the
+  QR screen and scans again therefore keeps its identity instead of appearing as
+  a duplicate.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks
