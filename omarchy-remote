@@ -1686,10 +1686,15 @@ class MirrorSession:
 
     def state(self, device_id=None):
         requested = self.requested
-        if device_id is not None and self.target:
-            # A phone that was not chosen must not see "the computer wants your
-            # screen" and start streaming anyway.
-            requested = requested and self.target == device_id
+        if device_id is not None:
+            # A phone is asked to capture only when the session is meant for
+            # it: explicitly targeted at it, or — in an untargeted session —
+            # only while no phone has answered yet. Once one phone owns such a
+            # session the others must stop capturing and retrying.
+            if self.target:
+                requested = requested and self.target == device_id
+            elif self.owner:
+                requested = requested and self.owner == device_id
         return {"requested": requested,
                 "streaming": self.streaming,
                 "viewOnly": self.view_only,
