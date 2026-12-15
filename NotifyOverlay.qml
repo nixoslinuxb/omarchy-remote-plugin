@@ -90,8 +90,15 @@ PanelWindow {
       var parsed = JSON.parse(String(raw || "[]"))
       if (!Array.isArray(parsed)) { items = []; return }
       items = parsed.slice(-4).reverse()
-      if (replyKey !== "" && !items.some(function (entry) { return entry.key === replyKey })) {
+      // The editor belongs to one card, which means one device *and* one key:
+      // two phones can push the same key, and the draft must not survive on the
+      // wrong card.
+      if (replyKey !== "" && !items.some(function (entry) {
+            return entry.key === replyKey
+              && String(entry.device || "") === replyDevice
+          })) {
         replyKey = ""
+        replyDevice = ""
         replyText = ""
       }
     } catch (error) {
@@ -166,7 +173,6 @@ PanelWindow {
     replyKey = String(item.key)
     replyDevice = String(item.device || "")
     replyText = ""
-    Qt.callLater(function () { replyField.forceActiveFocus() })
   }
 
   function finishReply(send) {
@@ -201,6 +207,7 @@ PanelWindow {
           id: card
           required property var modelData
           readonly property bool replying: root.replyKey === String(modelData.key)
+                                           && root.replyDevice === String(modelData.device || "")
 
           width: column.width
           height: body.implicitHeight + Style.space(20)
@@ -288,6 +295,9 @@ PanelWindow {
               width: parent.width
               visible: card.replying
               spacing: Style.space(6)
+              // Focus follows the card that opened, not whichever editor
+              // happened to be created last.
+              onVisibleChanged: if (visible) Qt.callLater(function () { replyField.forceActiveFocus() })
 
               TextField {
                 id: replyField
