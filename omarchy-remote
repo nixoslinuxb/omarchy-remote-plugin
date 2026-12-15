@@ -1308,26 +1308,38 @@ def choose_device(wanted, devices):
 
 
 def ask_device(prompt, devices):
-    """Pick a phone with Omarchy's own menu, so nothing has to be remembered."""
-    options = []
-    for device in devices:
-        # Glyph, label, and a subtext that says what state the phone is in.
-        options.append(device["name"] + "\t"
-                       + ("online" if device["online"] else "offline"))
-    try:
-        completed = subprocess.run(["omarchy", "menu", "select", prompt] + options,
-                                   capture_output=True, text=True, timeout=300)
-    except (OSError, subprocess.SubprocessError):
+    """Pick a phone at the terminal, so nothing has to be remembered.
+
+    Deliberately not `omarchy menu`: that has no `select` subcommand, and the
+    call silently returned the menu's subtext instead of a label, which chose
+    nothing. A numbered prompt works in any terminal, including over ssh.
+    """
+    if not devices:
         return None
-    if completed.returncode != 0:
+    if not sys.stdin.isatty():
+        # No one to ask (a script, a cron job): say what to pass instead.
+        names = ", ".join(device["name"] for device in devices)
+        print(f"{APP}: {prompt} {names}", file=sys.stderr)
+        print(f"{APP}: pass --device with one of the names above", file=sys.stderr)
         return None
-    chosen = completed.stdout.strip().split("\t")[0]
-    if not chosen:
-        return None
-    matches = [d for d in devices if d["name"] == chosen]
-    if len(matches) == 1:
-        return matches[0]["id"]
-    return None
+
+    print(prompt, file=sys.stderr)
+    for index, device in enumerate(devices, start=1):
+        state = "online" if device["online"] else "offline"
+        print(f"  {index}) {device['name']}  ({state})", file=sys.stderr)
+    while True:
+        try:
+            answer = input(f"1-{len(devices)} [1]: ").strip()
+        except EOFError:
+            return None
+        if answer == "":
+            return devices[0]["id"]
+        try:
+            choice = int(answer)
+        except ValueError:
+            continue
+        if 1 <= choice <= len(devices):
+            return devices[choice - 1]["id"]
 
 
 def set_volume(action, value=None):
