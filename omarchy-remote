@@ -1240,6 +1240,45 @@ def clipboard_out_state(device_id):
         return {"id": 0, "text": ""}
 
 
+def write_device_clipboard(device_id, text):
+    """Queue clipboard text for one phone the way the bar's paste icon does.
+
+    Another phone asking to share its clipboard uses this; the target collects
+    it from /api/clipboard/out on its next poll. Written to a temp file and
+    renamed, so a poll never reads half the text.
+    """
+    os.makedirs(CLIPBOARD_ROOT, mode=0o700, exist_ok=True)
+    path = device_clipboard(device_id)
+    temporary = os.path.join(
+        CLIPBOARD_ROOT,
+        f".{safe_device_id(device_id)}.{os.getpid()}.{secrets.token_hex(4)}")
+    try:
+        with open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        return False
+
+
+def relay_phone(device_id, sender):
+    """A paired phone the sender may hand something to, or None.
+
+    The computer's own bar client is not a phone and the sender cannot address
+    itself; anything not paired is refused.
+    """
+    if not isinstance(device_id, str) or not device_id:
+        return None
+    if device_id == LOCAL_DEVICE or device_id == sender:
+        return None
+    return device_id if device_id in read_devices() else None
+
+
 def outbox_items(device_id):
     items = []
     directory = device_outbox(device_id)
@@ -1265,14 +1304,29 @@ def outbox_path(device_id, item_id):
     return path if os.path.isfile(path) and not os.path.islink(path) else None
 
 
-def queue_file(device_id, source):
-    """Copy one file into a phone's outbox and return the queued name.
+def publish_outbox_temp(directory, temporary, name):
+    """Link a finished temporary file into an outbox under a free name.
 
-    The outbox is polled while this runs, so the bytes are written to a
-    dot-prefixed temporary that the listing skips, then linked into place: the
-    phone never sees a half-written file, and an existing name is never
-    overwritten (`os.link` fails when the name is taken).
+    The outbox is polled while files are written, so bytes go to a dot-prefixed
+    temporary the listing skips and only then get linked into place: the phone
+    never sees a half-written file, and an existing name is never overwritten
+    (`os.link` fails when the name is taken).
     """
+    stem, dot, ext = name.rpartition(".")
+    counter = 0
+    while counter < 10000:
+        suffix = f"-{counter}" if counter else ""
+        candidate = (stem + suffix + dot + ext) if dot else (name + suffix)
+        try:
+            os.link(temporary, os.path.join(directory, candidate))
+            return candidate
+        except FileExistsError:
+            counter += 1
+    raise OSError("too many files with the same name")
+
+
+def queue_file(device_id, source):
+    """Copy one file into a phone's outbox and return the queued name."""
     directory = device_outbox(device_id)
     name = safe_filename(os.path.basename(source))
     temporary = None
@@ -1281,17 +1335,7 @@ def queue_file(device_id, source):
         with os.fdopen(fd, "wb") as out, open(source, "rb") as src:
             shutil.copyfileobj(src, out, 65536)
         os.chmod(temporary, 0o600)
-        stem, dot, ext = name.rpartition(".")
-        counter = 0
-        while counter < 10000:
-            suffix = f"-{counter}" if counter else ""
-            candidate = (stem + suffix + dot + ext) if dot else (name + suffix)
-            try:
-                os.link(temporary, os.path.join(directory, candidate))
-                return candidate
-            except FileExistsError:
-                counter += 1
-        raise OSError("too many files with the same name")
+        return publish_outbox_temp(directory, temporary, name)
     finally:
         if temporary is not None:
             try:
@@ -2344,10 +2388,27 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0:
             return self._send(400, {"error": "empty body"})
 
-        try:
-            target, target_fd = upload_target(name)
-        except OSError as error:
-            return self._send(500, {"error": f"cannot create file: {error}"})
+        # A phone may share a file with another paired phone. The bytes land in
+        # that phone's outbox (staged as a hidden temp, then linked into place)
+        # instead of this computer's Documents folder.
+        relay_name = query.get("device", [""])[0]
+        relay = None
+        if relay_name:
+            relay = relay_phone(relay_name, self.device)
+            if relay is None:
+                return self._send(404, {"error": "unknown device"})
+
+        if relay is not None:
+            directory = device_outbox(relay)
+            try:
+                target_fd, target = tempfile.mkstemp(prefix=".incoming-", dir=directory)
+            except OSError as error:
+                return self._send(500, {"error": f"cannot create file: {error}"})
+        else:
+            try:
+                target, target_fd = upload_target(name)
+            except OSError as error:
+                return self._send(500, {"error": f"cannot create file: {error}"})
         written = 0
         try:
             with os.fdopen(target_fd, "wb") as handle:
@@ -2379,6 +2440,20 @@ class Handler(BaseHTTPRequestHandler):
             os.chmod(target, 0o600)
         except OSError:
             pass
+        if relay is not None:
+            try:
+                queued = publish_outbox_temp(directory, target, name)
+            except OSError as error:
+                return self._send(500, {"error": f"cannot queue file: {error}"})
+            finally:
+                try:
+                    os.unlink(target)
+                except OSError:
+                    pass
+            print(f"omarchy-remote: file {self.device} -> {relay}: {queued} "
+                  f"({written} bytes)", flush=True)
+            return self._send(200, {"ok": True, "bytes": written,
+                                    "name": queued, "device": relay})
         return self._send(200, {"ok": True, "path": target,
                                 "bytes": written, "name": os.path.basename(target)})
 
@@ -2444,6 +2519,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "empty clipboard"})
             if len(text) > 200_000:
                 return self._send(413, {"error": "clipboard too large"})
+            # A phone can hand its clipboard to another paired phone, with the
+            # computer as relay. Without a target it goes to the computer's own
+            # clipboard, which is the original behaviour.
+            target_name = body.get("device")
+            if target_name:
+                target = relay_phone(target_name, self.device)
+                if target is None:
+                    return self._send(404, {"error": "unknown device"})
+                if not write_device_clipboard(target, text):
+                    return self._send(500, {"error": "clipboard queue unavailable"})
+                print(f"omarchy-remote: clipboard {self.device} -> {target}, "
+                      f"{len(text)} chars", flush=True)
+                return self._send(200, {"ok": True, "chars": len(text), "device": target})
             if not set_clipboard(text):
                 return self._send(500, {"error": "clipboard unavailable"})
             # Length only: the text itself stays out of the log.

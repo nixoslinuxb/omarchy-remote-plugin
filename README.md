@@ -72,6 +72,13 @@ the paired connection — no adb, no scrcpy.
   request without one gets a fresh id of its own. A phone that drops back to the
   QR screen and scans again therefore keeps its identity instead of appearing as
   a duplicate.
+- **Sharing between phones**: from a phone you can hand your clipboard or files
+  to another paired phone, with the computer relaying it. When more than one
+  phone is online, **Send clipboard** and **Send files** ask which device the
+  share goes to — the computer itself or one of the connected phones. A relayed
+  clipboard appears on the target phone's clipboard; a relayed file waits in
+  that phone's outbox and lands in its `Downloads/OmarchyRemote/`. A phone only
+  ever sees its own clipboard, file queue and notification cards.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks
