@@ -2243,23 +2243,44 @@ MIRROR = MirrorSession()
 # live player video (computer -> phone)
 # --------------------------------------------------------------------------
 
+class LiveViewer:
+    """One phone subscribed to the live player stream.
+
+    Each phone gets its own video and audio queues so a slow or audio-less
+    phone can never hold back another one. The audio queue exists only while
+    that phone has the audio stream open (a phone without headphones does not
+    open it), and video is only pushed once the phone has opened its stream.
+    """
+
+    def __init__(self, device_id, video_max, audio_max):
+        self.device = device_id
+        self.video_max = video_max
+        self.audio_max = audio_max
+        self.video = None
+        self.audio = None
+        self.video_broken = False
+
+
 class LiveSession:
-    """Streams the window of the player now playing to one paired phone.
+    """Streams the window of the player now playing to every asking phone.
 
     gpu-screen-recorder captures the player's window region from this
-    computer's display and NVENC-encodes it; ffmpeg only remuxes that stream
-    into Annex-B H.264 with access-unit delimiters (plus ADTS AAC for the
-    player application's own audio), which the phone's MediaCodec decodes
-    straight onto a Surface. One session at a time, owned by the phone that
-    asked for it; it ends when that phone stops it or its viewer goes away.
+    computer's display once and NVENC-encodes it; ffmpeg remuxes that stream
+    into Annex-B H.264 with access-unit delimiters and repeats SPS/PPS before
+    every keyframe (so a phone that joins late can configure its decoder),
+    plus ADTS AAC for the player application's own audio. Every subscribed
+    phone receives the same chunks through its own queues. The capture runs
+    while at least one phone is subscribed, and stops when the last one leaves
+    or stops reading for a few seconds.
     """
 
     MAX_QUEUED = 120
-    START_GRACE = 6.0        # started but no viewer connected
-    VIEWER_GRACE = 4.0       # viewer disconnected
+    START_GRACE = 6.0        # started but no phone has opened a stream
+    VIEWER_GRACE = 4.0       # no subscriber opened or read a stream
     MAX_WIDTH = 960
     FPS = 30
     VIDEO_KBPS = 3500
+    KEYINT_SECONDS = 2
     # MPRIS application names that are browsers, mapped to Hyprland window classes.
     BROWSER_CLASSES = {
         "chromium": ("helium", "chromium", "chrome", "brave", "edge", "vivaldi",
@@ -2281,12 +2302,10 @@ class LiveSession:
         self.active = False
         self.info = {}
         self.window = {}
-        self.video = queue.Queue(maxsize=self.MAX_QUEUED)
-        self.audio = queue.Queue(maxsize=self.MAX_QUEUED)
+        self.viewers = {}
         self.generation = 0
-        self.viewers = 0
         self.started = 0.0
-        self.last_viewer = 0.0
+        self.last_activity = 0.0
         self.procs = []
         self.fds = []
         self.threads = []
@@ -2409,163 +2428,268 @@ class LiveSession:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def start(self, device_id):
-        with self.op_lock:
-            self.stop()
-            player = current_player()
-            if player is None:
-                return False, "Nothing is playing"
-            window = self._window_for(player)
-            if window is None:
-                return False, "The player window is not visible on screen"
-            gsr = shutil.which("gpu-screen-recorder")
-            if not gsr or not shutil.which("ffmpeg"):
-                return False, "gpu-screen-recorder and ffmpeg are required"
-            out_w = min(self.MAX_WIDTH, window["w"]) // 2 * 2
-            out_h = max(2, int(round(window["h"] * out_w / window["w"])) // 2 * 2)
-            audio_app = self._audio_app(window, player)
-            video_q = queue.Queue(maxsize=self.MAX_QUEUED)
-            audio_q = queue.Queue(maxsize=self.MAX_QUEUED)
-            with self.lock:
-                self.video = video_q
-                self.audio = audio_q
-            region = f"{window['w']}x{window['h']}+{window['x']}+{window['y']}"
-            gsr_cmd = [gsr, "-v", "no", "-w", region,
-                       "-s", f"{out_w}x{out_h}", "-f", str(self.FPS),
-                       "-k", "h264", "-c", "mkv", "-bm", "cbr",
-                       "-q", str(self.VIDEO_KBPS), "-cursor", "no"]
-            if audio_app:
-                gsr_cmd += ["-a", "app:" + audio_app, "-ac", "aac"]
-            gsr_cmd += ["-o", "/dev/stdout"]
-            try:
-                log_handle = open(os.path.join(RUNTIME, "live.log"), "ab", buffering=0)
-            except OSError:
-                log_handle = subprocess.DEVNULL
-            gsr_proc = None
-            try:
-                gsr_proc = subprocess.Popen(
-                    gsr_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=log_handle, close_fds=True)
-            except OSError as error:
-                if log_handle is not subprocess.DEVNULL:
-                    log_handle.close()
-                return False, f"capture failed: {error}"
-            ffmpeg_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
-                          "-fflags", "nobuffer", "-probesize", "32",
-                          "-analyzeduration", "0",
-                          "-f", "matroska", "-i", "pipe:0",
-                          "-map", "0:v:0", "-c:v", "copy",
-                          "-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert",
-                          "-flush_packets", "1", "-f", "h264", "pipe:1"]
-            audio_fd = None
-            pass_fds = ()
-            if audio_app:
-                read_fd, write_fd = os.pipe()
-                os.set_inheritable(write_fd, True)
-                audio_fd = read_fd
-                pass_fds = (write_fd,)
-                ffmpeg_cmd += ["-map", "0:a:0", "-c:a", "copy",
-                               "-flush_packets", "1", "-f", "adts",
-                               "pipe:%d" % write_fd]
-            try:
-                ff_proc = subprocess.Popen(
-                    ffmpeg_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                    stderr=log_handle, bufsize=0, pass_fds=pass_fds)
-            except OSError as error:
-                gsr_proc.terminate()
-                if audio_app:
-                    os.close(write_fd)
-                    os.close(read_fd)
-                if log_handle is not subprocess.DEVNULL:
-                    log_handle.close()
-                return False, f"remux failed: {error}"
-            if audio_app:
+    def _start_capture_locked(self):
+        """Start the capture pipeline. Caller holds op_lock."""
+        self._stop_locked(quiet=True)
+        player = current_player()
+        if player is None:
+            return False, "Nothing is playing"
+        window = self._window_for(player)
+        if window is None:
+            return False, "The player window is not visible on screen"
+        gsr = shutil.which("gpu-screen-recorder")
+        if not gsr or not shutil.which("ffmpeg"):
+            return False, "gpu-screen-recorder and ffmpeg are required"
+        out_w = min(self.MAX_WIDTH, window["w"]) // 2 * 2
+        out_h = max(2, int(round(window["h"] * out_w / window["w"])) // 2 * 2)
+        audio_app = self._audio_app(window, player)
+        region = f"{window['w']}x{window['h']}+{window['x']}+{window['y']}"
+        gsr_cmd = [gsr, "-v", "no", "-w", region,
+                   "-s", f"{out_w}x{out_h}", "-f", str(self.FPS),
+                   "-k", "h264", "-c", "mkv", "-bm", "cbr",
+                   "-q", str(self.VIDEO_KBPS), "-cursor", "no",
+                   "-keyint", str(self.KEYINT_SECONDS)]
+        if audio_app:
+            gsr_cmd += ["-a", "app:" + audio_app, "-ac", "aac"]
+        gsr_cmd += ["-o", "/dev/stdout"]
+        try:
+            log_handle = open(os.path.join(RUNTIME, "live.log"), "ab", buffering=0)
+        except OSError:
+            log_handle = subprocess.DEVNULL
+        try:
+            gsr_proc = subprocess.Popen(
+                gsr_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=log_handle, close_fds=True)
+        except OSError as error:
+            if log_handle is not subprocess.DEVNULL:
+                log_handle.close()
+            return False, f"capture failed: {error}"
+        ffmpeg_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                      "-fflags", "nobuffer", "-probesize", "32",
+                      "-analyzeduration", "0",
+                      "-f", "matroska", "-i", "pipe:0",
+                      "-map", "0:v:0", "-c:v", "copy",
+                      "-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert,dump_extra=freq=keyframe",
+                      "-flush_packets", "1", "-f", "h264", "pipe:1"]
+        audio_fd = None
+        pass_fds = ()
+        write_fd = None
+        if audio_app:
+            read_fd, write_fd = os.pipe()
+            os.set_inheritable(write_fd, True)
+            audio_fd = read_fd
+            pass_fds = (write_fd,)
+            ffmpeg_cmd += ["-map", "0:a:0", "-c:a", "copy",
+                           "-flush_packets", "1", "-f", "adts",
+                           "pipe:%d" % write_fd]
+        try:
+            ff_proc = subprocess.Popen(
+                ffmpeg_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=log_handle, bufsize=0, pass_fds=pass_fds)
+        except OSError as error:
+            gsr_proc.terminate()
+            if write_fd is not None:
                 os.close(write_fd)
-            gen = 0
+                os.close(audio_fd)
+            if log_handle is not subprocess.DEVNULL:
+                log_handle.close()
+            return False, f"remux failed: {error}"
+        if write_fd is not None:
+            os.close(write_fd)
+        with self.lock:
+            self.generation += 1
+            gen = self.generation
+            self.requested = True
+            self.active = True
+            self.window = dict(window)
+            self.info = {"w": out_w, "h": out_h, "fps": self.FPS, "codec": "h264",
+                         "audio": "aac" if audio_app else "",
+                         "rate": 48000 if audio_app else 0,
+                         "channels": 2 if audio_app else 0,
+                         "title": window.get("title") or "",
+                         "window": [window["x"], window["y"], window["w"], window["h"]]}
+            self.started = time.monotonic()
+            self.last_activity = self.started
+            self.stats = {"since": int(time.time()), "generation": gen}
+            self.procs = [gsr_proc, ff_proc]
+            self.fds = [audio_fd] if audio_fd is not None else []
+        feed = threading.Thread(target=self._feed, args=(gsr_proc, ff_proc, gen),
+                                daemon=True)
+        video_reader = threading.Thread(
+            target=self._read_pipe, args=(ff_proc.stdout, gen), daemon=True)
+        threads = [feed, video_reader]
+        if audio_fd is not None:
+            audio_reader = threading.Thread(
+                target=self._read_fd, args=(audio_fd, gen), daemon=True)
+            threads.append(audio_reader)
+            audio_reader.start()
+        feed.start()
+        video_reader.start()
+        with self.lock:
+            self.threads = threads
+        return True, "ok"
+
+    def subscribe(self, device_id):
+        """Add one phone to the stream, starting the capture if needed."""
+        with self.op_lock:
             with self.lock:
-                self.generation += 1
-                gen = self.generation
+                if self.active:
+                    viewer = self.viewers.get(device_id)
+                    if viewer is None:
+                        self.viewers[device_id] = LiveViewer(
+                            device_id, self.MAX_QUEUED, self.MAX_QUEUED)
+                    self.last_activity = time.monotonic()
+                    info = dict(self.info)
+                    return True, "ok"
+            ok, detail = self._start_capture_locked()
+            if not ok:
+                return False, detail
+            with self.lock:
+                self.viewers[device_id] = LiveViewer(
+                    device_id, self.MAX_QUEUED, self.MAX_QUEUED)
                 self.device = device_id
-                self.requested = True
-                self.active = True
-                self.window = dict(window)
-                self.info = {"w": out_w, "h": out_h, "fps": self.FPS, "codec": "h264",
-                             "audio": "aac" if audio_app else "",
-                             "rate": 48000 if audio_app else 0,
-                             "channels": 2 if audio_app else 0,
-                             "title": window.get("title") or "",
-                             "window": [window["x"], window["y"], window["w"], window["h"]]}
-                self.started = time.monotonic()
-                self.last_viewer = 0.0
-                self.viewers = 0
-                self.stats = {"since": int(time.time()), "generation": gen}
-                self.procs = [gsr_proc, ff_proc]
-                self.fds = [audio_fd] if audio_fd is not None else []
-            feed = threading.Thread(target=self._feed, args=(gsr_proc, ff_proc, gen),
-                                    daemon=True)
-            video_reader = threading.Thread(
-                target=self._read_pipe, args=(ff_proc.stdout, video_q, gen), daemon=True)
-            threads = [feed, video_reader]
-            if audio_fd is not None:
-                audio_reader = threading.Thread(
-                    target=self._read_fd, args=(audio_fd, audio_q, gen), daemon=True)
-                threads.append(audio_reader)
-                audio_reader.start()
-            feed.start()
-            video_reader.start()
-            with self.lock:
-                self.threads = threads
+                if self.device == "":
+                    self.device = device_id
+                self.last_activity = time.monotonic()
             print(f"omarchy-remote: live video for {device_id}: "
-                  f"{window['w']}x{window['h']} -> {out_w}x{out_h}"
-                  f"{' audio=' + audio_app if audio_app else ''}", flush=True)
+                  f"{self.window['w']}x{self.window['h']} -> "
+                  f"{self.info['w']}x{self.info['h']}"
+                  f"{' audio' if self.info['audio'] else ''}", flush=True)
             return True, "ok"
+
+    def unsubscribe(self, device_id):
+        """Remove one phone; the capture stops when nobody is left."""
+        with self.op_lock:
+            with self.lock:
+                viewer = self.viewers.pop(device_id, None)
+                if viewer is not None:
+                    self._wake(viewer.video)
+                    self._wake(viewer.audio)
+                    viewer.video = None
+                    viewer.audio = None
+                self.device = next(iter(self.viewers), "")
+                self.last_activity = time.monotonic()
+                empty = not self.viewers
+            if empty:
+                self._stop_locked(quiet=False)
+            return viewer is not None
+
+    @staticmethod
+    def _wake(q):
+        if q is None:
+            return
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+        try:
+            q.put_nowait(None)
+        except queue.Full:
+            pass
+
+    def _stop_locked(self, quiet=True):
+        with self.lock:
+            was = self.active
+            self.active = False
+            self.requested = False
+            self.generation += 1
+            viewers, self.viewers = self.viewers, {}
+            for viewer in viewers.values():
+                self._wake(viewer.video)
+                self._wake(viewer.audio)
+                viewer.video = None
+                viewer.audio = None
+            self.info = {}
+            self.window = {}
+            procs, self.procs = self.procs, []
+            fds, self.fds = self.fds, []
+            threads, self.threads = self.threads, []
+            self.device = ""
+        for process in procs:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        for process in procs:
+            try:
+                process.wait(timeout=1.5)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+        for process in procs:
+            for stream in (process.stdin, process.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=0.5)
+        if was and not quiet:
+            print("omarchy-remote: live video stopped", flush=True)
+        return was
 
     def stop(self, quiet=True):
         with self.op_lock:
-            with self.lock:
-                was = self.active
-                self.active = False
-                self.requested = False
-                self.generation += 1
-                self.viewers = 0
-                self.info = {}
-                self.window = {}
-                procs, self.procs = self.procs, []
-                fds, self.fds = self.fds, []
-                threads, self.threads = self.threads, []
-                self.device = ""
-            for process in procs:
-                if process.poll() is None:
-                    try:
-                        process.terminate()
-                    except OSError:
-                        pass
-            for process in procs:
-                try:
-                    process.wait(timeout=1.5)
-                except (subprocess.TimeoutExpired, OSError):
-                    try:
-                        process.kill()
-                    except OSError:
-                        pass
-            for process in procs:
-                for stream in (process.stdin, process.stdout):
-                    if stream is not None:
-                        try:
-                            stream.close()
-                        except (OSError, ValueError):
-                            pass
-            for fd in fds:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-            for thread in threads:
-                if thread.is_alive():
-                    thread.join(timeout=0.5)
-            if was and not quiet:
-                print("omarchy-remote: live video stopped", flush=True)
-            return was
+            return self._stop_locked(quiet=quiet)
+
+    # -- streams opened by each phone ---------------------------------------
+
+    def open_video(self, device_id):
+        """Create a fresh video queue for one phone's stream request."""
+        with self.lock:
+            if not self.active:
+                return None, 0, {}
+            viewer = self.viewers.get(device_id)
+            if viewer is None:
+                return None, 0, {}
+            q = queue.Queue(maxsize=viewer.video_max)
+            viewer.video = q
+            viewer.video_broken = False
+            self.last_activity = time.monotonic()
+            return q, self.generation, dict(self.info)
+
+    def close_video(self, device_id, q):
+        with self.lock:
+            viewer = self.viewers.get(device_id)
+            if viewer is not None and viewer.video is q:
+                viewer.video = None
+                viewer.video_broken = False
+
+    def open_audio(self, device_id):
+        with self.lock:
+            if not self.active:
+                return None, 0, {}
+            viewer = self.viewers.get(device_id)
+            if viewer is None:
+                return None, 0, {}
+            if not self.info.get("audio"):
+                return None, 0, dict(self.info)
+            q = queue.Queue(maxsize=viewer.audio_max)
+            viewer.audio = q
+            self.last_activity = time.monotonic()
+            return q, self.generation, dict(self.info)
+
+    def close_audio(self, device_id, q):
+        with self.lock:
+            viewer = self.viewers.get(device_id)
+            if viewer is not None and viewer.audio is q:
+                viewer.audio = None
+
+    def touch(self, device_id):
+        with self.lock:
+            if self.active and device_id in self.viewers:
+                self.last_activity = time.monotonic()
 
     # -- streaming -----------------------------------------------------------
 
@@ -2611,70 +2735,102 @@ class LiveSession:
             except (OSError, ValueError):
                 pass
 
-    def _read_pipe(self, reader, target, gen):
+    def _read_pipe(self, reader, gen):
         try:
             while True:
                 chunk = reader.read(65536)
                 if not chunk:
                     break
-                self._push(target, chunk, gen)
+                self._push_video(chunk, gen)
         except (OSError, ValueError, AttributeError):
             pass
 
-    def _read_fd(self, fd, target, gen):
+    def _read_fd(self, fd, gen):
         try:
             while True:
                 chunk = os.read(fd, 32768)
                 if not chunk:
                     break
-                self._push(target, chunk, gen)
+                self._push_audio(chunk, gen)
         except OSError:
             pass
 
-    def _push(self, target, chunk, gen):
+    def _push_video(self, chunk, gen):
         if not chunk:
             return
-        while True:
-            if not self.requested or self.generation != gen:
+        with self.lock:
+            if not self.active or self.generation != gen:
                 return
-            try:
-                target.put(chunk, timeout=0.5)
+            for viewer in self.viewers.values():
+                q = viewer.video
+                if q is None or viewer.video_broken:
+                    continue
+                try:
+                    q.put_nowait(chunk)
+                except queue.Full:
+                    # This phone fell behind. Losing one chunk breaks its
+                    # H.264 reference chain, so end that phone's stream and
+                    # let it reconnect; SPS/PPS repeat before every keyframe,
+                    # so the new decoder comes up within one keyframe interval
+                    # while every other phone keeps receiving uninterrupted.
+                    viewer.video_broken = True
+                    self._wake(q)
+
+    def _push_audio(self, chunk, gen):
+        if not chunk:
+            return
+        with self.lock:
+            if not self.active or self.generation != gen:
                 return
-            except queue.Full:
-                continue
+            for viewer in self.viewers.values():
+                q = viewer.audio
+                if q is None:
+                    continue
+                try:
+                    q.put_nowait(chunk)
+                except queue.Full:
+                    # AAC frames are independent enough: drop the oldest frame
+                    # for this phone and keep going.
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                    try:
+                        q.put_nowait(chunk)
+                    except queue.Full:
+                        pass
 
     # -- endpoints -----------------------------------------------------------
 
-    def viewer_open(self):
-        with self.lock:
-            self.viewers += 1
-            self.last_viewer = time.monotonic()
-
-    def viewer_closed(self):
-        with self.lock:
-            self.viewers = max(0, self.viewers - 1)
-            self.last_viewer = time.monotonic()
-
     def state(self, device_id=None):
         with self.lock:
-            active = self.active
-            owner = self.device
-            info = dict(self.info) if device_id == owner else {}
-        return {"active": active, "owner": owner, "info": info}
+            subscribed = device_id in self.viewers if device_id is not None else False
+            return {
+                "active": bool(self.active and subscribed),
+                "owner": device_id if subscribed else (next(iter(self.viewers), "") or ""),
+                "devices": list(self.viewers.keys()),
+                "info": dict(self.info) if subscribed else {},
+            }
 
     def reap(self):
         with self.lock:
             if not self.active:
                 return
             now = time.monotonic()
-            if self.viewers > 0:
-                self.last_viewer = now
-                return
-            if self.last_viewer == 0.0:
-                if now - self.started > self.START_GRACE:
-                    self.stop(quiet=False)
-            elif now - self.last_viewer > self.VIEWER_GRACE:
-                self.stop(quiet=False)
+            if not self.viewers:
+                idle = now - self.last_activity
+                kill = idle > self.VIEWER_GRACE and now - self.started > self.START_GRACE
+            else:
+                kill = False
+                if now - self.last_activity > self.VIEWER_GRACE:
+                    kill = True
+        if kill:
+            with self.op_lock:
+                with self.lock:
+                    if self.active and not self.viewers:
+                        self._stop_locked(quiet=False)
+                    elif self.active and time.monotonic() - self.last_activity > self.VIEWER_GRACE:
+                        self._stop_locked(quiet=False)
 
 
 LIVE = LiveSession()
@@ -3287,39 +3443,39 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _live_stream(self, kind):
-        """Serves the live player capture to the phone that owns it."""
-        with LIVE.lock:
-            if not LIVE.active or LIVE.device != self.device:
-                return self._send(409, {"error": "no live session"})
-            generation = LIVE.generation
-            info = dict(LIVE.info)
-            video_q = LIVE.video
-            audio_q = LIVE.audio
-        if kind == "audio" and not info.get("audio"):
-            return self._send(404, {"error": "no audio in this stream"})
-        LIVE.viewer_open()
+        """Serves the live player capture to one subscribed phone."""
         if kind == "video":
+            q, generation, info = LIVE.open_video(self.device)
+            if q is None:
+                return self._send(409, {"error": "no live session"})
             header = {"w": info.get("w", 0), "h": info.get("h", 0),
                       "fps": info.get("fps", 30), "codec": info.get("codec", "h264"),
                       "audio": info.get("audio", "")}
-            queue_obj = video_q
             ctype = "video/h264"
+            closer = lambda: LIVE.close_video(self.device, q)
         else:
+            q, generation, info = LIVE.open_audio(self.device)
+            if q is None:
+                if info and not info.get("audio"):
+                    return self._send(404, {"error": "no audio in this stream"})
+                return self._send(409, {"error": "no live session"})
             header = {"audio": info.get("audio", "aac"),
                       "rate": info.get("rate", 48000),
                       "channels": info.get("channels", 2)}
-            queue_obj = audio_q
             ctype = "audio/aac"
+            closer = lambda: LIVE.close_audio(self.device, q)
         self._begin_chunked(ctype)
         self._write_chunk((json.dumps(header) + "\n").encode())
         try:
-            while (LIVE.active and LIVE.generation == generation
-                   and LIVE.device == self.device):
+            while LIVE.active and LIVE.generation == generation:
                 try:
-                    chunk = queue_obj.get(timeout=0.5)
+                    chunk = q.get(timeout=0.5)
                 except queue.Empty:
                     continue
+                if chunk is None:
+                    break
                 self._write_chunk(chunk)
+                LIVE.touch(self.device)
         except (OSError, BrokenPipeError):
             pass
         finally:
@@ -3327,7 +3483,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._end_chunked()
             except OSError:
                 pass
-            LIVE.viewer_closed()
+            closer()
         return None
 
     def _mirror_input_out(self):
@@ -3806,12 +3962,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/live":
             action = str(body.get("action") or "")
             if action == "start":
-                ok, detail = LIVE.start(self.device)
+                ok, detail = LIVE.subscribe(self.device)
                 if not ok:
                     return self._send(409, {"error": detail})
                 return self._send(200, {"ok": True, "live": LIVE.state(self.device)})
             if action == "stop":
-                LIVE.stop(quiet=False)
+                LIVE.unsubscribe(self.device)
                 return self._send(200, {"ok": True})
             return self._send(400, {"error": "unknown action"})
 
