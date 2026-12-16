@@ -42,9 +42,16 @@ from gi.repository import Gio, GLib
 
 APP = "omarchy-remote"
 RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), APP)
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME",
+                                         os.path.expanduser("~/.local/state")), APP)
+# The TLS identity is a long-lived host key, like an SSH host key: generated
+# once, kept in the state directory, and reused across service restarts and
+# reboots. Paired phones pin its fingerprint, so rotating it would force every
+# phone to scan the QR again for no security gain — the pairing key, which is
+# what actually enrols a new phone, still rotates on every start.
+CERT_FILE = os.path.join(STATE_DIR, "tls", "cert.pem")
+KEY_FILE = os.path.join(STATE_DIR, "tls", "key.pem")
 STATE_FILE = os.path.join(RUNTIME, "state.json")
-CERT_FILE = os.path.join(RUNTIME, "cert.pem")
-KEY_FILE = os.path.join(RUNTIME, "key.pem")
 QR_FILE = os.path.join(RUNTIME, "pair.png")
 PID_FILE = os.path.join(RUNTIME, "pid")
 LOG_FILE = os.path.join(RUNTIME, "service.log")
@@ -116,20 +123,32 @@ def fingerprint(cert_path):
 
 
 def make_cert():
+    """Keep one TLS identity per computer; create it only when missing/stale."""
     ensure_runtime()
-    for path in (CERT_FILE, KEY_FILE):
-        try:
-            os.unlink(path)
-        except FileNotFoundError:
-            pass
-    subprocess.run(
-        ["openssl", "req", "-x509", "-newkey", "ec",
-         "-pkeyopt", "ec_paramgen_curve:prime256v1",
-         "-keyout", KEY_FILE, "-out", CERT_FILE,
-         "-days", "1", "-nodes",
-         "-subj", "/CN=omarchy-remote",
-         "-addext", "subjectAltName=IP:127.0.0.1"],
-        check=True, capture_output=True)
+    tls_dir = os.path.dirname(CERT_FILE)
+    os.makedirs(tls_dir, mode=0o700, exist_ok=True)
+    os.chmod(tls_dir, 0o700)
+    valid = False
+    if os.path.isfile(CERT_FILE) and os.path.isfile(KEY_FILE):
+        check = subprocess.run(
+            ["openssl", "x509", "-in", CERT_FILE, "-noout", "-checkend", str(30 * 86400)],
+            capture_output=True)
+        valid = check.returncode == 0
+    if not valid:
+        tmp_cert, tmp_key = CERT_FILE + ".new", KEY_FILE + ".new"
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec",
+             "-pkeyopt", "ec_paramgen_curve:prime256v1",
+             "-keyout", tmp_key, "-out", tmp_cert,
+             "-days", "3650", "-nodes",
+             "-subj", "/CN=omarchy-remote",
+             "-addext", "subjectAltName=IP:127.0.0.1"],
+            check=True, capture_output=True)
+        os.chmod(tmp_key, 0o600)
+        os.chmod(tmp_cert, 0o644)
+        os.replace(tmp_key, KEY_FILE)
+        os.replace(tmp_cert, CERT_FILE)
+        print("omarchy-remote: issued a new TLS identity", flush=True)
     os.chmod(KEY_FILE, 0o600)
     return fingerprint(CERT_FILE)
 
@@ -2220,6 +2239,454 @@ class MirrorControl:
 MIRROR = MirrorSession()
 
 
+# --------------------------------------------------------------------------
+# live player video (computer -> phone)
+# --------------------------------------------------------------------------
+
+class LiveSession:
+    """Streams the window of the player now playing to one paired phone.
+
+    gpu-screen-recorder captures the player's window region from this
+    computer's display and NVENC-encodes it; ffmpeg only remuxes that stream
+    into Annex-B H.264 with access-unit delimiters (plus ADTS AAC for the
+    player application's own audio), which the phone's MediaCodec decodes
+    straight onto a Surface. One session at a time, owned by the phone that
+    asked for it; it ends when that phone stops it or its viewer goes away.
+    """
+
+    MAX_QUEUED = 120
+    START_GRACE = 6.0        # started but no viewer connected
+    VIEWER_GRACE = 4.0       # viewer disconnected
+    MAX_WIDTH = 960
+    FPS = 30
+    VIDEO_KBPS = 3500
+    # MPRIS application names that are browsers, mapped to Hyprland window classes.
+    BROWSER_CLASSES = {
+        "chromium": ("helium", "chromium", "chrome", "brave", "edge", "vivaldi",
+                     "opera", "thorium", "ungoogled"),
+        "chrome": ("helium", "chromium", "chrome", "brave", "edge", "vivaldi",
+                   "opera", "thorium", "ungoogled"),
+        "firefox": ("firefox", "zen", "librewolf", "waterfox", "floorp"),
+        "brave": ("brave",),
+        "vivaldi": ("vivaldi",),
+        "edge": ("edge", "microsoft-edge"),
+    }
+    SKIP_CLASSES = ("org.omarchyremote",)
+
+    def __init__(self):
+        self.op_lock = threading.RLock()
+        self.lock = threading.Lock()
+        self.device = ""
+        self.requested = False
+        self.active = False
+        self.info = {}
+        self.window = {}
+        self.video = queue.Queue(maxsize=self.MAX_QUEUED)
+        self.audio = queue.Queue(maxsize=self.MAX_QUEUED)
+        self.generation = 0
+        self.viewers = 0
+        self.started = 0.0
+        self.last_viewer = 0.0
+        self.procs = []
+        self.fds = []
+        self.threads = []
+        self.stats = {}
+
+    # -- discovery ---------------------------------------------------------
+
+    @staticmethod
+    def _app_leaf(app):
+        return (app or "").rsplit(".", 1)[-1].lower()
+
+    def _clients(self):
+        try:
+            out = subprocess.run(["hyprctl", "clients", "-j"],
+                                 capture_output=True, text=True, timeout=3).stdout
+            data = json.loads(out or "[]")
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+
+    def _monitors(self):
+        try:
+            out = subprocess.run(["hyprctl", "monitors", "-j"],
+                                 capture_output=True, text=True, timeout=3).stdout
+            data = json.loads(out or "[]")
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+
+    def _matches_player(self, client, player):
+        title = (player.get("title") or "").strip().lower()
+        leaf = self._app_leaf(player.get("app"))
+        family = self.BROWSER_CLASSES.get(leaf)
+        cls = (client.get("class") or "").lower()
+        client_title = (client.get("title") or "").lower()
+        if title and client_title and (title in client_title or client_title in title):
+            return 3
+        if family:
+            if cls and any(term in cls for term in family):
+                return 2
+        elif cls and leaf and (leaf in cls or cls in leaf):
+            return 2
+        return 0
+
+    def _window_for(self, player):
+        """The visible Hyprland window showing the player, with its region."""
+        clients = self._clients()
+        monitors = self._monitors()
+        active_spaces = set()
+        for monitor in monitors:
+            space = (monitor.get("activeWorkspace") or {}).get("id")
+            if space is not None:
+                active_spaces.add(space)
+        best = None
+        best_key = None
+        for client in clients:
+            if not client.get("mapped", True) or client.get("hidden"):
+                continue
+            cls = (client.get("class") or "")
+            if any(skip in cls for skip in self.SKIP_CLASSES):
+                continue
+            score = self._matches_player(client, player)
+            if not score:
+                continue
+            space = (client.get("workspace") or {}).get("id")
+            if active_spaces and space not in active_spaces:
+                continue
+            size = client.get("size") or [0, 0]
+            area = int(size[0] or 0) * int(size[1] or 0)
+            if area < 64 * 64:
+                continue
+            key = (score, area)
+            if best is None or key > best_key:
+                best, best_key = client, key
+        if best is None:
+            return None
+        at = best.get("at") or [0, 0]
+        size = best.get("size") or [0, 0]
+        x, y, w, h = int(at[0]), int(at[1]), int(size[0]), int(size[1])
+        monitor_id = best.get("monitor")
+        bounds = None
+        for monitor in monitors:
+            if monitor_id is not None and monitor.get("id") == monitor_id:
+                bounds = (int(monitor.get("x", 0)), int(monitor.get("y", 0)),
+                          int(monitor.get("width", 0)), int(monitor.get("height", 0)))
+                break
+        if bounds is None:
+            return None
+        mx, my, mw, mh = bounds
+        x0, y0 = max(x, mx), max(y, my)
+        x1, y1 = min(x + w, mx + mw), min(y + h, my + mh)
+        w, h = (x1 - x0) & ~1, (y1 - y0) & ~1
+        if w < 64 or h < 64:
+            return None
+        return {"x": x0, "y": y0, "w": w, "h": h,
+                "class": best.get("class") or "", "title": best.get("title") or "",
+                "monitor": monitor_id, "workspace": (best.get("workspace") or {}).get("id")}
+
+    @staticmethod
+    def _audio_app(window, player):
+        """The player application's own audio stream, if GSR can see it."""
+        try:
+            out = subprocess.run(["gpu-screen-recorder", "--list-application-audio"],
+                                 capture_output=True, text=True, timeout=4).stdout
+        except (OSError, subprocess.SubprocessError):
+            return None
+        names = [line.strip() for line in out.splitlines() if line.strip()]
+        if not names:
+            return None
+        leaves = {(window.get("class") or "").lower(),
+                  LiveSession._app_leaf(player.get("app"))}
+        words = [w for w in (window.get("title") or "").lower().replace("-", " ").split()
+                 if len(w) >= 3]
+        for name in names:
+            low = name.lower()
+            for term in list(leaves) + words:
+                if term and (term == low or (len(term) >= 5 and (term in low or low in term))):
+                    return name
+        return None
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def start(self, device_id):
+        with self.op_lock:
+            self.stop()
+            player = current_player()
+            if player is None:
+                return False, "Nothing is playing"
+            window = self._window_for(player)
+            if window is None:
+                return False, "The player window is not visible on screen"
+            gsr = shutil.which("gpu-screen-recorder")
+            if not gsr or not shutil.which("ffmpeg"):
+                return False, "gpu-screen-recorder and ffmpeg are required"
+            out_w = min(self.MAX_WIDTH, window["w"]) // 2 * 2
+            out_h = max(2, int(round(window["h"] * out_w / window["w"])) // 2 * 2)
+            audio_app = self._audio_app(window, player)
+            video_q = queue.Queue(maxsize=self.MAX_QUEUED)
+            audio_q = queue.Queue(maxsize=self.MAX_QUEUED)
+            with self.lock:
+                self.video = video_q
+                self.audio = audio_q
+            region = f"{window['w']}x{window['h']}+{window['x']}+{window['y']}"
+            gsr_cmd = [gsr, "-v", "no", "-w", region,
+                       "-s", f"{out_w}x{out_h}", "-f", str(self.FPS),
+                       "-k", "h264", "-c", "mkv", "-bm", "cbr",
+                       "-q", str(self.VIDEO_KBPS), "-cursor", "no"]
+            if audio_app:
+                gsr_cmd += ["-a", "app:" + audio_app, "-ac", "aac"]
+            gsr_cmd += ["-o", "/dev/stdout"]
+            try:
+                log_handle = open(os.path.join(RUNTIME, "live.log"), "ab", buffering=0)
+            except OSError:
+                log_handle = subprocess.DEVNULL
+            gsr_proc = None
+            try:
+                gsr_proc = subprocess.Popen(
+                    gsr_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=log_handle, close_fds=True)
+            except OSError as error:
+                if log_handle is not subprocess.DEVNULL:
+                    log_handle.close()
+                return False, f"capture failed: {error}"
+            ffmpeg_cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+                          "-fflags", "nobuffer", "-probesize", "32",
+                          "-analyzeduration", "0",
+                          "-f", "matroska", "-i", "pipe:0",
+                          "-map", "0:v:0", "-c:v", "copy",
+                          "-bsf:v", "h264_mp4toannexb,h264_metadata=aud=insert",
+                          "-flush_packets", "1", "-f", "h264", "pipe:1"]
+            audio_fd = None
+            pass_fds = ()
+            if audio_app:
+                read_fd, write_fd = os.pipe()
+                os.set_inheritable(write_fd, True)
+                audio_fd = read_fd
+                pass_fds = (write_fd,)
+                ffmpeg_cmd += ["-map", "0:a:0", "-c:a", "copy",
+                               "-flush_packets", "1", "-f", "adts",
+                               "pipe:%d" % write_fd]
+            try:
+                ff_proc = subprocess.Popen(
+                    ffmpeg_cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                    stderr=log_handle, bufsize=0, pass_fds=pass_fds)
+            except OSError as error:
+                gsr_proc.terminate()
+                if audio_app:
+                    os.close(write_fd)
+                    os.close(read_fd)
+                if log_handle is not subprocess.DEVNULL:
+                    log_handle.close()
+                return False, f"remux failed: {error}"
+            if audio_app:
+                os.close(write_fd)
+            gen = 0
+            with self.lock:
+                self.generation += 1
+                gen = self.generation
+                self.device = device_id
+                self.requested = True
+                self.active = True
+                self.window = dict(window)
+                self.info = {"w": out_w, "h": out_h, "fps": self.FPS, "codec": "h264",
+                             "audio": "aac" if audio_app else "",
+                             "rate": 48000 if audio_app else 0,
+                             "channels": 2 if audio_app else 0,
+                             "title": window.get("title") or "",
+                             "window": [window["x"], window["y"], window["w"], window["h"]]}
+                self.started = time.monotonic()
+                self.last_viewer = 0.0
+                self.viewers = 0
+                self.stats = {"since": int(time.time()), "generation": gen}
+                self.procs = [gsr_proc, ff_proc]
+                self.fds = [audio_fd] if audio_fd is not None else []
+            feed = threading.Thread(target=self._feed, args=(gsr_proc, ff_proc, gen),
+                                    daemon=True)
+            video_reader = threading.Thread(
+                target=self._read_pipe, args=(ff_proc.stdout, video_q, gen), daemon=True)
+            threads = [feed, video_reader]
+            if audio_fd is not None:
+                audio_reader = threading.Thread(
+                    target=self._read_fd, args=(audio_fd, audio_q, gen), daemon=True)
+                threads.append(audio_reader)
+                audio_reader.start()
+            feed.start()
+            video_reader.start()
+            with self.lock:
+                self.threads = threads
+            print(f"omarchy-remote: live video for {device_id}: "
+                  f"{window['w']}x{window['h']} -> {out_w}x{out_h}"
+                  f"{' audio=' + audio_app if audio_app else ''}", flush=True)
+            return True, "ok"
+
+    def stop(self, quiet=True):
+        with self.op_lock:
+            with self.lock:
+                was = self.active
+                self.active = False
+                self.requested = False
+                self.generation += 1
+                self.viewers = 0
+                self.info = {}
+                self.window = {}
+                procs, self.procs = self.procs, []
+                fds, self.fds = self.fds, []
+                threads, self.threads = self.threads, []
+                self.device = ""
+            for process in procs:
+                if process.poll() is None:
+                    try:
+                        process.terminate()
+                    except OSError:
+                        pass
+            for process in procs:
+                try:
+                    process.wait(timeout=1.5)
+                except (subprocess.TimeoutExpired, OSError):
+                    try:
+                        process.kill()
+                    except OSError:
+                        pass
+            for process in procs:
+                for stream in (process.stdin, process.stdout):
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except (OSError, ValueError):
+                            pass
+            for fd in fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            for thread in threads:
+                if thread.is_alive():
+                    thread.join(timeout=0.5)
+            if was and not quiet:
+                print("omarchy-remote: live video stopped", flush=True)
+            return was
+
+    # -- streaming -----------------------------------------------------------
+
+    @staticmethod
+    def _feed(gsr_proc, ff_proc, gen):
+        """Pass gpu-screen-recorder's matroska output into ffmpeg."""
+        source = gsr_proc.stdout
+        try:
+            # GSR may print the output path (or a marker) before the stream;
+            # wait for the EBML header (or FLV magic) and forward from there.
+            head = b""
+            start = -1
+            while len(head) < 8192:
+                piece = source.read1(4096) if hasattr(source, "read1") else source.read(1)
+                if not piece:
+                    break
+                head += piece
+                ebml = head.find(b"\x1a\x45\xdf\xa3")
+                flv = head.find(b"FLV")
+                if ebml >= 0:
+                    start = ebml
+                    break
+                if flv >= 0:
+                    start = flv
+                    break
+            if start >= 0:
+                ff_proc.stdin.write(head[start:])
+                ff_proc.stdin.flush()
+            while True:
+                piece = source.read1(65536) if hasattr(source, "read1") else source.read(65536)
+                if not piece:
+                    break
+                try:
+                    ff_proc.stdin.write(piece)
+                    ff_proc.stdin.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    break
+        except (OSError, ValueError, AttributeError):
+            pass
+        finally:
+            try:
+                ff_proc.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    def _read_pipe(self, reader, target, gen):
+        try:
+            while True:
+                chunk = reader.read(65536)
+                if not chunk:
+                    break
+                self._push(target, chunk, gen)
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def _read_fd(self, fd, target, gen):
+        try:
+            while True:
+                chunk = os.read(fd, 32768)
+                if not chunk:
+                    break
+                self._push(target, chunk, gen)
+        except OSError:
+            pass
+
+    def _push(self, target, chunk, gen):
+        if not chunk:
+            return
+        while True:
+            if not self.requested or self.generation != gen:
+                return
+            try:
+                target.put(chunk, timeout=0.5)
+                return
+            except queue.Full:
+                continue
+
+    # -- endpoints -----------------------------------------------------------
+
+    def viewer_open(self):
+        with self.lock:
+            self.viewers += 1
+            self.last_viewer = time.monotonic()
+
+    def viewer_closed(self):
+        with self.lock:
+            self.viewers = max(0, self.viewers - 1)
+            self.last_viewer = time.monotonic()
+
+    def state(self, device_id=None):
+        with self.lock:
+            active = self.active
+            owner = self.device
+            info = dict(self.info) if device_id == owner else {}
+        return {"active": active, "owner": owner, "info": info}
+
+    def reap(self):
+        with self.lock:
+            if not self.active:
+                return
+            now = time.monotonic()
+            if self.viewers > 0:
+                self.last_viewer = now
+                return
+            if self.last_viewer == 0.0:
+                if now - self.started > self.START_GRACE:
+                    self.stop(quiet=False)
+            elif now - self.last_viewer > self.VIEWER_GRACE:
+                self.stop(quiet=False)
+
+
+LIVE = LiveSession()
+
+
+def live_reaper():
+    while True:
+        time.sleep(0.7)
+        LIVE.reap()
+
+
+
 def mirror_reaper():
     """End the session when the viewer window closes on its own."""
     while True:
@@ -2476,7 +2943,10 @@ class Handler(BaseHTTPRequestHandler):
                            else read_device_notifications(self.device)),
                      # A pending ring is addressed to one phone only.
                      "ring": None if self.device == LOCAL_DEVICE
-                     else pending_ring(self.device)}
+                     else pending_ring(self.device),
+                     # Live player video: only the phone that asked learns
+                     # the stream geometry.
+                     "live": LIVE.state(self.device)}
             return self._send(200, state)
         if path == "/api/art":
             if not self._require_auth(query):
@@ -2557,6 +3027,16 @@ class Handler(BaseHTTPRequestHandler):
             if self.device != LOCAL_DEVICE:
                 return self._send(403, {"error": "viewer only"})
             return self._send(200, MIRROR.clipboard)
+
+        if path == "/api/live/video":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._live_stream("video")
+
+        if path == "/api/live/audio":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._live_stream("audio")
 
         if path == "/api/mirror/input":
             if not self._require_auth(query):
@@ -2804,6 +3284,50 @@ class Handler(BaseHTTPRequestHandler):
                 self._end_chunked()
             except OSError:
                 pass
+        return None
+
+    def _live_stream(self, kind):
+        """Serves the live player capture to the phone that owns it."""
+        with LIVE.lock:
+            if not LIVE.active or LIVE.device != self.device:
+                return self._send(409, {"error": "no live session"})
+            generation = LIVE.generation
+            info = dict(LIVE.info)
+            video_q = LIVE.video
+            audio_q = LIVE.audio
+        if kind == "audio" and not info.get("audio"):
+            return self._send(404, {"error": "no audio in this stream"})
+        LIVE.viewer_open()
+        if kind == "video":
+            header = {"w": info.get("w", 0), "h": info.get("h", 0),
+                      "fps": info.get("fps", 30), "codec": info.get("codec", "h264"),
+                      "audio": info.get("audio", "")}
+            queue_obj = video_q
+            ctype = "video/h264"
+        else:
+            header = {"audio": info.get("audio", "aac"),
+                      "rate": info.get("rate", 48000),
+                      "channels": info.get("channels", 2)}
+            queue_obj = audio_q
+            ctype = "audio/aac"
+        self._begin_chunked(ctype)
+        self._write_chunk((json.dumps(header) + "\n").encode())
+        try:
+            while (LIVE.active and LIVE.generation == generation
+                   and LIVE.device == self.device):
+                try:
+                    chunk = queue_obj.get(timeout=0.5)
+                except queue.Empty:
+                    continue
+                self._write_chunk(chunk)
+        except (OSError, BrokenPipeError):
+            pass
+        finally:
+            try:
+                self._end_chunked()
+            except OSError:
+                pass
+            LIVE.viewer_closed()
         return None
 
     def _mirror_input_out(self):
@@ -3279,6 +3803,18 @@ class Handler(BaseHTTPRequestHandler):
             SELECTED["app"] = selected["app"] if selected else None
             return self._send(200, media_state())
 
+        if path == "/api/live":
+            action = str(body.get("action") or "")
+            if action == "start":
+                ok, detail = LIVE.start(self.device)
+                if not ok:
+                    return self._send(409, {"error": detail})
+                return self._send(200, {"ok": True, "live": LIVE.state(self.device)})
+            if action == "stop":
+                LIVE.stop(quiet=False)
+                return self._send(200, {"ok": True})
+            return self._send(400, {"error": "unknown action"})
+
         if path == "/api/mirror":
             action = str(body.get("action") or "")
             # Starting a session and steering its capture belong to the viewer
@@ -3709,6 +4245,7 @@ def serve(bind, port):
     Config.started = int(time.time())
     threading.Thread(target=presence_writer, daemon=True).start()
     threading.Thread(target=mirror_reaper, daemon=True).start()
+    threading.Thread(target=live_reaper, daemon=True).start()
 
     try:
         httpd.serve_forever()
@@ -3719,6 +4256,7 @@ def serve(bind, port):
         # Covers stop, the phone's Disconnect, and a crash: the uinput daemon
         # and the mirror window must never outlive the service that owns them.
         MIRROR.stop(quiet=True)
+        LIVE.stop(quiet=True)
         release_pointer()
         for path in (PID_FILE, STATE_FILE, os.path.join(RUNTIME, "presence.json"),
                      os.path.join(RUNTIME, "token")):
@@ -3827,7 +4365,7 @@ def cmd_stop(_args):
     for path in (PID_FILE, STATE_FILE,
                  os.path.join(RUNTIME, "presence.json"),
                  os.path.join(RUNTIME, "token"),
-                 CERT_FILE, KEY_FILE, QR_FILE):
+                 QR_FILE):
         try:
             os.unlink(path)
         except FileNotFoundError:

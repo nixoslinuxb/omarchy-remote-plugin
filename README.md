@@ -31,7 +31,16 @@ the paired connection — no adb, no scrcpy.
 ## Features
 
 - **Media**: play/pause, next/previous, seek, volume, mute, album art, and a
-  player/tab picker. The bar widget and the phone share one service.
+  player/tab picker. The bar widget and the phone share one service. While
+  something is playing, the phone's media page can show the **live video of the
+  player's window** instead of the still cover: with the media page open, the
+  phone asks the computer to stream the window currently showing the selected
+  player (matched by title/application against Hyprland's window list), captured
+  with `gpu-screen-recorder` and remuxed by ffmpeg into H.264 + AAC for the
+  phone's hardware decoder. Leaving the media page or backgrounding the app ends
+  the stream; one phone owns the live stream at a time and only that phone can
+  read it. If nothing is playing or the player window is not visible on screen
+  the phone keeps showing the artwork.
 - **Mirror**: shows the phone's screen in its own window and drives it with this
   computer's mouse and keyboard — click to tap, hold to **long press**, drag to
   swipe, type to type. No USB, no adb and no scrcpy: the phone captures its own
@@ -210,7 +219,10 @@ menu so you pick there.
 ## Security and permissions
 
 - The service binds **only the LAN address**, not every interface, and serves
-  HTTPS with a fresh self-signed certificate on every start.
+  HTTPS with a self-signed certificate generated once and kept in the state
+  directory (like an SSH host key). Paired phones pin its SHA-256 fingerprint,
+  so service restarts and reboots keep them paired; the pairing key that
+  enrols a new phone still rotates on every start.
 - Pairing uses a one-time key inside the QR code, regenerated on every start, so
   only a fresh QR can enrol a new phone. The key is traded for a **per-device
   token**; that token survives restarts, so phones stay paired.
