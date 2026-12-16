@@ -38,8 +38,10 @@ the paired connection — no adb, no scrcpy.
   player (matched by title/application against Hyprland's window list), captured
   with `gpu-screen-recorder` and remuxed by ffmpeg into H.264 + AAC for the
   phone's hardware decoder. **Nothing is captured without this computer's
-  user allowing it**: a phone's request appears in the bar panel (and as a
-  desktop notification) naming the phone and the video; only **Allow** starts
+  user allowing it**: a phone's request appears as an overlay card on the
+  screen (it stays visible above fullscreen games and videos, where the bar
+  panel is hidden) and in the bar panel, naming the phone and the video; only
+  **Allow** starts
   the capture (or `omarchy-remote live-allow --device <phone>` from a terminal).
   Each subscriber is approved separately, and the approval is tied to the
   window it named — if the video changed by the time the user answers, the

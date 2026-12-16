@@ -896,6 +896,14 @@ BarWidget {
     bar: root.bar
   }
 
+  // Asks the desktop user to allow a phone's live view. Drawn on the overlay
+  // layer so it stays visible over a fullscreen game or video, where the bar
+  // panel is hidden.
+  ConsentOverlay {
+    id: consent
+    bar: root.bar
+  }
+
   // A glass capsule holding one icon. No label: the icon is the whole control.
   component GlassIconButton: Item {
     id: glass
