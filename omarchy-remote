@@ -2389,6 +2389,17 @@ class LiveSession:
         except (OSError, ValueError, subprocess.SubprocessError):
             return []
 
+    def _layers(self):
+        """Layer-shell surfaces per monitor, or None if Hyprland cannot be
+        queried (then the window cannot be verified and capture pauses)."""
+        try:
+            out = subprocess.run(["hyprctl", "layers", "-j"],
+                                 capture_output=True, text=True, timeout=3).stdout
+            data = json.loads(out or "{}")
+            return data if isinstance(data, dict) else None
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return None
+
     def _matches_player(self, client, player):
         title = (player.get("title") or "").strip().lower()
         leaf = self._app_leaf(player.get("app"))
@@ -2405,16 +2416,22 @@ class LiveSession:
         return 0
 
     def _window_for(self, player):
-        """The visible Hyprland window showing the player, with its region."""
+        """The visible Hyprland window showing the player, with its region.
+
+        A candidate that is covered by a layer-shell surface (top or overlay
+        layer, for example a notification, bar popup or lock screen) is not
+        approved: the captured region would contain that surface instead of
+        only the player window.
+        """
         clients = self._clients()
         monitors = self._monitors()
+        layers = self._layers()
         active_spaces = set()
         for monitor in monitors:
             space = (monitor.get("activeWorkspace") or {}).get("id")
             if space is not None:
                 active_spaces.add(space)
-        best = None
-        best_key = None
+        candidates = []
         for client in clients:
             if not client.get("mapped", True) or client.get("hidden"):
                 continue
@@ -2431,33 +2448,36 @@ class LiveSession:
             area = int(size[0] or 0) * int(size[1] or 0)
             if area < 64 * 64:
                 continue
-            key = (score, area)
-            if best is None or key > best_key:
-                best, best_key = client, key
-        if best is None:
-            return None
-        at = best.get("at") or [0, 0]
-        size = best.get("size") or [0, 0]
-        x, y, w, h = int(at[0]), int(at[1]), int(size[0]), int(size[1])
-        monitor_id = best.get("monitor")
-        bounds = None
-        for monitor in monitors:
-            if monitor_id is not None and monitor.get("id") == monitor_id:
-                bounds = (int(monitor.get("x", 0)), int(monitor.get("y", 0)),
-                          int(monitor.get("width", 0)), int(monitor.get("height", 0)))
-                break
-        if bounds is None:
-            return None
-        mx, my, mw, mh = bounds
-        x0, y0 = max(x, mx), max(y, my)
-        x1, y1 = min(x + w, mx + mw), min(y + h, my + mh)
-        w, h = (x1 - x0) & ~1, (y1 - y0) & ~1
-        if w < 64 or h < 64:
-            return None
-        return {"x": x0, "y": y0, "w": w, "h": h,
-                "class": best.get("class") or "", "title": best.get("title") or "",
-                "address": best.get("address") or "",
-                "monitor": monitor_id, "workspace": (best.get("workspace") or {}).get("id")}
+            candidates.append(((score, area), client))
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _key, best in candidates:
+            at = best.get("at") or [0, 0]
+            size = best.get("size") or [0, 0]
+            x, y, w, h = int(at[0]), int(at[1]), int(size[0]), int(size[1])
+            monitor_id = best.get("monitor")
+            bounds = None
+            for monitor in monitors:
+                if monitor_id is not None and monitor.get("id") == monitor_id:
+                    bounds = (int(monitor.get("x", 0)), int(monitor.get("y", 0)),
+                              int(monitor.get("width", 0)), int(monitor.get("height", 0)))
+                    break
+            if bounds is None:
+                continue
+            mx, my, mw, mh = bounds
+            x0, y0 = max(x, mx), max(y, my)
+            x1, y1 = min(x + w, mx + mw), min(y + h, my + mh)
+            w, h = (x1 - x0) & ~1, (y1 - y0) & ~1
+            if w < 64 or h < 64:
+                continue
+            region = {"x": x0, "y": y0, "w": w, "h": h}
+            if layers is None or self._layer_obstruction(monitors, layers, region, monitor_id):
+                continue
+            return {"x": x0, "y": y0, "w": w, "h": h,
+                    "class": best.get("class") or "", "title": best.get("title") or "",
+                    "address": best.get("address") or "",
+                    "monitor": monitor_id,
+                    "workspace": (best.get("workspace") or {}).get("id")}
+        return None
 
     def _audio_app(self, window, player):
         """The player application's own audio stream, if GSR can see it.
@@ -2866,15 +2886,69 @@ class LiveSession:
         bx, by, bw, bh = b["x"], b["y"], b["w"], b["h"]
         return (ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by)
 
-    def _evaluate_window(self, clients, monitors, window=None):
+    @classmethod
+    def _layer_obstruction(cls, monitors, layers, region, monitor_id):
+        """The namespace of a visible layer-shell surface drawn above normal
+        windows over `region` on the monitor, or None.
+
+        Only the top (level 2) and overlay (level 3) layers are above ordinary
+        windows; background and bottom layers are behind the approved window.
+        A layer with alpha 0 (hidden, e.g. the bar while a window is
+        fullscreen) does not cover anything.
+        """
+        if not isinstance(layers, dict):
+            return "unknown"
+        name = None
+        for monitor in monitors:
+            if monitor.get("id") == monitor_id:
+                name = monitor.get("name")
+                break
+        if name is None:
+            # Some hyprctl versions key layers by monitor name only; fall back
+            # to every monitor when the id cannot be mapped.
+            candidates = list(layers.values())
+        else:
+            entry = layers.get(name)
+            candidates = [entry] if entry is not None else []
+        for entry in candidates:
+            if not isinstance(entry, dict):
+                continue
+            levels = entry.get("levels") or {}
+            for level, surfaces in levels.items():
+                try:
+                    if int(level) < 2:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                for surface in surfaces or []:
+                    try:
+                        alpha = float(surface.get("alpha", 1))
+                    except (TypeError, ValueError):
+                        alpha = 1.0
+                    if alpha <= 0.01:
+                        continue
+                    box = {"x": int(surface.get("x", 0)),
+                           "y": int(surface.get("y", 0)),
+                           "w": int(surface.get("w", 0)),
+                           "h": int(surface.get("h", 0))}
+                    if box["w"] <= 0 or box["h"] <= 0:
+                        continue
+                    if cls._overlap(region, box):
+                        return surface.get("namespace") or "layer"
+        return None
+
+    def _evaluate_window(self, clients, monitors, window=None, layers=None):
         """("ok", current region) if the approved window is the only thing
         visible there, ("hidden", None) otherwise.
 
         The approved window is identified by its address, so a fullscreen
         toggle, move or resize keeps the approval (the capture restarts at the
         new region). It counts as hidden when it is gone, unmapped, hidden, on
-        another workspace, or another window is stacked above it over its
-        region.
+        another workspace, another window is stacked above it over its region,
+        or a visible layer-shell surface in the top/overlay layer is drawn
+        above it over its region (a layer overlay can stay open when the
+        stream tries to resume). `layers=None` skips the layer check (tests
+        that only exercise client stacking); production passes `_layers()`.
         """
         if window is None:
             with self.lock:
@@ -2901,6 +2975,10 @@ class LiveSession:
         region = self._window_region(target, monitors)
         if region is None:
             return "hidden", None
+        if layers is not None:
+            if self._layer_obstruction(monitors, layers, region,
+                                       target.get("monitor")):
+                return "hidden", None
         target_hist = target.get("focusHistoryID")
         for client in clients:
             if client.get("address") == address:
@@ -2923,9 +3001,9 @@ class LiveSession:
                 return "hidden", None
         return "ok", region
 
-    def _window_still_authorized(self, clients, monitors):
+    def _window_still_authorized(self, clients, monitors, layers=None):
         """True while the approved window is visible and uncovered."""
-        state, _region = self._evaluate_window(clients, monitors)
+        state, _region = self._evaluate_window(clients, monitors, layers=layers)
         return state == "ok"
 
     def invalidate(self):
@@ -2972,12 +3050,19 @@ class LiveSession:
         # cannot block subscribe/unsubscribe/stop.
         clients = self._clients()
         monitors = self._monitors()
+        layers = self._layers()
         with self.op_lock:
             with self.lock:
                 if not self.active or self.window.get("address") != window.get("address"):
                     return
                 self.last_verify = now
-            state, region = self._evaluate_window(clients, monitors, window)
+            if layers is None:
+                # Hyprland's layer list could not be read: the compositor
+                # cannot guarantee the region shows only the approved window.
+                state, region = "hidden", None
+            else:
+                state, region = self._evaluate_window(clients, monitors, window,
+                                                      layers=layers)
             with self.lock:
                 if not self.active or self.window.get("address") != window.get("address"):
                     return
@@ -3269,7 +3354,7 @@ def live_reaper():
 # Events that can change what is visible in the captured region. Any of them
 # stops delivery at once; the verifier then re-checks the approved window.
 HYPR_EVENT_IGNORE = {
-    "openlayer", "closelayer", "submap", "bell", "notify", "screencast",
+    "submap", "bell", "notify", "screencast",
     "configreloaded", "windowtitle", "windowtitlev2",
 }
 
