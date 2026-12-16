@@ -82,6 +82,9 @@ BarWidget {
   property string mirrorDevice: ""
   property bool mirrorPickerOpen: false
   readonly property var mirrorState: presence.mirror || ({})
+  // Phones waiting for this computer's user to allow the live view of the
+  // playing window. Nothing is captured until allowed here.
+  readonly property var liveRequests: (presence.live && presence.live.pending) || []
   function mirrorTarget() {
     if (mirrorDevice !== "" && onlineDevices.some(function (d) { return d.id === mirrorDevice }))
       return mirrorDevice
@@ -355,6 +358,21 @@ BarWidget {
     command: [root.mirrorBin].concat(root.mirrorArgs)
   }
 
+  // Allow / deny a phone's request to show the playing window on this computer.
+  property string liveDecisionTarget: ""
+  property bool liveDecisionAllow: true
+  function decideLive(id, allow) {
+    liveDecisionTarget = String(id)
+    liveDecisionAllow = allow
+    liveDecisionProc.running = true
+  }
+  Process {
+    id: liveDecisionProc
+    command: [root.bin, root.liveDecisionAllow ? "live-allow" : "live-deny",
+              "--device", root.liveDecisionTarget]
+    onRunningChanged: if (!running) settle.restart()
+  }
+
   // Rings one paired phone; the target is the row whose icon was clicked.
   Process {
     id: ringProc
@@ -381,7 +399,9 @@ BarWidget {
     anchors.fill: parent
     bar: root.bar
     text: root.iconText
-    tooltipText: root.connected ? "Phone connected" : "Phone remote — waiting for the phone"
+    tooltipText: root.liveRequests.length > 0
+      ? "Live view request — open to allow or deny"
+      : (root.connected ? "Phone connected" : "Phone remote — waiting for the phone")
     active: root.connected
     onPressed: function(b) { if (b === Qt.LeftButton) root.toggle() }
   }
@@ -439,6 +459,88 @@ BarWidget {
             color: root.connected ? root.accent : root.muted
             font.family: root.bar ? root.bar.fontFamily : Style.font.family
             font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      // A phone asked to show the playing window here: the user decides.
+      Column {
+        width: parent.width
+        spacing: Style.space(6)
+        visible: root.liveRequests.length > 0
+
+        Text {
+          textFormat: Text.PlainText
+          text: "Show the playing video on this computer?"
+          color: root.foreground
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.bodySmall
+        }
+
+        Repeater {
+          model: root.liveRequests
+
+          Rectangle {
+            required property var modelData
+            width: parent.width
+            height: liveRow.implicitHeight + Style.space(16)
+            radius: Style.space(12)
+            color: Qt.rgba(root.foreground.r, root.foreground.g, root.foreground.b, 0.07)
+            border.width: 1
+            border.color: Qt.rgba(1, 1, 1, 0.10)
+
+            Row {
+              id: liveRow
+              anchors.left: parent.left
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              anchors.leftMargin: Style.space(10)
+              anchors.rightMargin: Style.space(8)
+              spacing: Style.space(8)
+
+              Column {
+                width: parent.width - Style.space(28) * 2 - Style.space(16)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(2)
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.name
+                  color: root.foreground
+                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                  elide: Text.ElideRight
+                  width: parent.width
+                }
+
+                Text {
+                  textFormat: Text.PlainText
+                  text: modelData.title || "Playing video"
+                  color: root.muted
+                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                  font.pixelSize: Style.font.caption
+                  elide: Text.ElideRight
+                  width: parent.width
+                }
+              }
+
+              GlassIconButton {
+                boxSize: Style.space(28)
+                glyphSize: Style.space(14)
+                iconSource: Qt.resolvedUrl("icons/confirm.svg")
+                tooltip: "Allow " + modelData.name + " to show the video"
+                onClicked: root.decideLive(modelData.device, true)
+              }
+
+              GlassIconButton {
+                boxSize: Style.space(28)
+                glyphSize: Style.space(14)
+                iconSource: Qt.resolvedUrl("icons/dismiss.svg")
+                tooltip: "Deny " + modelData.name
+                onClicked: root.decideLive(modelData.device, false)
+              }
+            }
           }
         }
       }

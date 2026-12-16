@@ -37,13 +37,25 @@ the paired connection — no adb, no scrcpy.
   phone asks the computer to stream the window currently showing the selected
   player (matched by title/application against Hyprland's window list), captured
   with `gpu-screen-recorder` and remuxed by ffmpeg into H.264 + AAC for the
-  phone's hardware decoder. **Several phones can watch at the same time**: the
-  window is captured once and fanned out to each subscribed phone through its
-  own queues, with SPS/PPS repeated before every keyframe so a phone joining
-  late starts within one keyframe interval. Leaving the media page or
-  backgrounding the app removes that phone; the capture stops when the last one
-  leaves. If nothing is playing or the player window is not visible on screen
-  the phone keeps showing the artwork.
+  phone's hardware decoder. **Nothing is captured without this computer's
+  user allowing it**: a phone's request appears in the bar panel (and as a
+  desktop notification) naming the phone and the video; only **Allow** starts
+  the capture (or `omarchy-remote live-allow --device <phone>` from a terminal).
+  Each subscriber is approved separately, and the approval is tied to the
+  window it named — if the video changed by the time the user answers, the
+  phone has to ask again. **The capture stays bound to that window**: while the
+  stream runs the service checks that the approved window is still mapped, on
+  the active workspace, at the exact region that was approved, and that no
+  other window is stacked above it over that region; the moment that stops
+  being true the capture ends. Application audio is only included while the
+  approved window is the application's only visible window. **Several phones
+  can watch at the same time**: the window is captured once and fanned out to
+  each approved phone through its own queues, with SPS/PPS repeated before
+  every keyframe so a phone joining late starts within one keyframe interval.
+  Leaving the media page or backgrounding the app removes that phone; the
+  capture stops when the last one leaves. If nothing is playing, the approval
+  is denied or expires, or the player window is not visible on screen the phone
+  keeps showing the artwork.
 - **Mirror**: shows the phone's screen in its own window and drives it with this
   computer's mouse and keyboard — click to tap, hold to **long press**, drag to
   swipe, type to type. No USB, no adb and no scrcpy: the phone captures its own

@@ -2161,14 +2161,26 @@ class MirrorSession:
             self.audio_epoch += 1
             self.drain("audio")
 
-    def adopt_clipboard(self, text):
-        """Store the phone's current clipboard for the viewer to pick up."""
+    def adopt_clipboard(self, device_id, generation, text):
+        """Store the phone's clipboard for the viewer of the same session.
+
+        The ownership check at the top of the request happens before the body
+        is read, so the session could have been stopped and a new one started
+        in between. The write is therefore re-checked under the state lock
+        against the owner and generation that authorized it: a late write from
+        an earlier session can never repopulate the clipboard for a new viewer.
+        Returns None on success or an error string.
+        """
         if not isinstance(text, str) or not text or len(text) > 200_000:
-            return False
+            return "bad clipboard"
         with self.lock:
+            if not self.requested:
+                return "no mirror session"
+            if self.generation != generation or self.owner != device_id:
+                return "stale mirror session"
             self.clipboard = {"id": time.time_ns(),
                               "text": text[:200_000]}
-        return True
+        return None
 
     def claim(self, device_id):
         """True when this device may stream the current session.
@@ -2186,6 +2198,18 @@ class MirrorSession:
                 return False
             self.owner = device_id
             return True
+
+    def claim_generation(self, device_id):
+        """Like claim(), and returns the generation this claim was made in."""
+        with self.lock:
+            if not self.requested:
+                return False, 0
+            if self.target and device_id != self.target:
+                return False, 0
+            if self.owner and self.owner != device_id:
+                return False, 0
+            self.owner = device_id
+            return True, self.generation
 
     def state(self, device_id=None):
         requested = self.requested
@@ -2295,6 +2319,9 @@ class LiveSession:
     }
     SKIP_CLASSES = ("org.omarchyremote",)
 
+    CONSENT_TTL = 120.0       # seconds a desktop approval request stays open
+    VERIFY_INTERVAL = 0.5     # seconds between window-binding checks
+
     def __init__(self):
         self.op_lock = threading.RLock()
         self.lock = threading.Lock()
@@ -2304,9 +2331,13 @@ class LiveSession:
         self.info = {}
         self.window = {}
         self.viewers = {}
+        # Phones waiting for the computer's user to allow the live view:
+        # device id -> {"at", "title", "window", "app"}.
+        self.pending = {}
         self.generation = 0
         self.started = 0.0
         self.last_activity = 0.0
+        self.last_verify = 0.0
         self.procs = []
         self.fds = []
         self.threads = []
@@ -2403,11 +2434,24 @@ class LiveSession:
             return None
         return {"x": x0, "y": y0, "w": w, "h": h,
                 "class": best.get("class") or "", "title": best.get("title") or "",
+                "address": best.get("address") or "",
                 "monitor": monitor_id, "workspace": (best.get("workspace") or {}).get("id")}
 
-    @staticmethod
-    def _audio_app(window, player):
-        """The player application's own audio stream, if GSR can see it."""
+    def _audio_app(self, window, player):
+        """The player application's own audio stream, if GSR can see it.
+
+        Application audio is captured per application, not per window. It is
+        only included when the authorized window is the application's only
+        visible window, so audio from another window of the same app (for
+        example a second browser window) cannot leak into the stream.
+        """
+        cls = (window.get("class") or "").lower()
+        if cls:
+            same = [c for c in self._clients()
+                    if c.get("mapped", True) and not c.get("hidden")
+                    and (c.get("class") or "").lower() == cls]
+            if len(same) > 1:
+                return None
         try:
             out = subprocess.run(["gpu-screen-recorder", "--list-application-audio"],
                                  capture_output=True, text=True, timeout=4).stdout
@@ -2429,7 +2473,7 @@ class LiveSession:
 
     # -- lifecycle ---------------------------------------------------------
 
-    def _start_capture_locked(self):
+    def _start_capture_locked(self, expected=None):
         """Start the capture pipeline. Caller holds op_lock."""
         self._stop_locked(quiet=True)
         player = current_player()
@@ -2438,6 +2482,9 @@ class LiveSession:
         window = self._window_for(player)
         if window is None:
             return False, "The player window is not visible on screen"
+        expected_address = (expected or {}).get("address") or ""
+        if expected_address and window.get("address") != expected_address:
+            return False, "The playing window changed"
         gsr = shutil.which("gpu-screen-recorder")
         if not gsr or not shutil.which("ffmpeg"):
             return False, "gpu-screen-recorder and ffmpeg are required"
@@ -2530,11 +2577,105 @@ class LiveSession:
             self.threads = threads
         return True, "ok"
 
-    def subscribe(self, device_id):
-        """Add one phone to the stream, starting the capture if needed."""
+    # -- desktop consent ---------------------------------------------------
+
+    def _notify_consent(self, device_id, title):
+        """Ask the computer's user to allow or deny this phone's live view."""
+        name = next((d["name"] for d in phone_devices() if d["id"] == device_id),
+                    "A paired phone")
+        what = f" of \"{title}\"" if title else ""
+        desktop_notify("Phone Remote — allow live view?",
+                       f"{name} wants to show the playing video{what} here. "
+                       f"Open the bar panel to allow or deny.")
+        # Bring the bar panel up so the request is one click away. Best
+        # effort: the shell may not be running (tests, headless sessions).
+        shell = shutil.which("omarchy-shell")
+        if shell and os.environ.get("WAYLAND_DISPLAY"):
+            try:
+                subprocess.Popen([shell, "-q", "yhcramo.remote", "open"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+
+    def request_subscribe(self, device_id):
+        """A phone asks for the live view; the computer's user must allow it.
+
+        Returns (ok, detail, pending). Nothing is captured and no stream is
+        opened until approve() is called from the desktop side.
+        """
+        with self.op_lock:
+            with self.lock:
+                if self.active and device_id in self.viewers:
+                    return True, "ok", False
+                entry = self.pending.get(device_id)
+                now = time.monotonic()
+                if entry is not None and now - entry["at"] <= self.CONSENT_TTL:
+                    return True, "pending", True
+            player = current_player()
+            if player is None:
+                return False, "Nothing is playing", False
+            window = self._window_for(player)
+            if window is None:
+                return False, "The player window is not visible on screen", False
+            title = player.get("title") or window.get("title") or ""
+            with self.lock:
+                self.pending[device_id] = {
+                    "at": time.monotonic(), "title": title,
+                    "window": dict(window), "app": player.get("app") or "",
+                }
+        self._notify_consent(device_id, title)
+        return True, "pending", True
+
+    def approve(self, device_id):
+        """The computer's user allowed this phone's live view.
+
+        The approval is for the window the panel named. If that window is no
+        longer the one that would be captured (the video changed, the window
+        closed or moved), the approval is void and the phone has to ask again.
+        """
+        with self.op_lock:
+            with self.lock:
+                entry = self.pending.pop(device_id, None)
+            if entry is None:
+                return False, "no pending request"
+            return self.subscribe(device_id, expected=entry.get("window") or {})
+
+    def deny(self, device_id):
+        """The computer's user refused this phone's live view."""
+        with self.lock:
+            return self.pending.pop(device_id, None) is not None
+
+    def pending_requests(self):
+        now = time.monotonic()
+        names = {d["id"]: d["name"] for d in phone_devices()}
+        with self.lock:
+            for device_id, entry in list(self.pending.items()):
+                if now - entry["at"] > self.CONSENT_TTL:
+                    self.pending.pop(device_id, None)
+            return [{"device": device_id,
+                     "name": names.get(device_id, "Phone"),
+                     "title": entry.get("title", "")}
+                    for device_id, entry in self.pending.items()]
+
+    def presence(self):
+        with self.lock:
+            active = self.active
+        return {"active": active, "pending": self.pending_requests()}
+
+    def subscribe(self, device_id, expected=None):
+        """Add one approved phone to the stream, starting the capture as needed.
+
+        `expected` is the window the desktop user approved; the capture only
+        starts (or the phone only joins) when that is still the window in
+        question.
+        """
+        expected_address = (expected or {}).get("address") or ""
         with self.op_lock:
             with self.lock:
                 if self.active:
+                    if expected_address and self.window.get("address") != expected_address:
+                        return False, "The playing window changed"
                     viewer = self.viewers.get(device_id)
                     if viewer is None:
                         self.viewers[device_id] = LiveViewer(
@@ -2542,7 +2683,7 @@ class LiveSession:
                     self.last_activity = time.monotonic()
                     info = dict(self.info)
                     return True, "ok"
-            ok, detail = self._start_capture_locked()
+            ok, detail = self._start_capture_locked(expected=expected)
             if not ok:
                 return False, detail
             with self.lock:
@@ -2550,6 +2691,7 @@ class LiveSession:
                     device_id, self.MAX_QUEUED, self.MAX_QUEUED)
                 self.device = next(iter(self.viewers), "")
                 self.last_activity = time.monotonic()
+                self.last_verify = time.monotonic()
             print(f"omarchy-remote: live video for {device_id}: "
                   f"{self.window['w']}x{self.window['h']} -> "
                   f"{self.info['w']}x{self.info['h']}"
@@ -2560,6 +2702,7 @@ class LiveSession:
         """Remove one phone; the capture stops when nobody is left."""
         with self.op_lock:
             with self.lock:
+                self.pending.pop(device_id, None)
                 viewer = self.viewers.pop(device_id, None)
                 if viewer is not None:
                     self._wake(viewer.video)
@@ -2572,6 +2715,110 @@ class LiveSession:
             if empty:
                 self._stop_locked(quiet=False)
             return viewer is not None
+
+    # -- window binding ----------------------------------------------------
+
+    def _window_region(self, client, monitors):
+        """The capture region a client covers on its monitor, or None."""
+        monitor_id = client.get("monitor")
+        bounds = None
+        for monitor in monitors:
+            if monitor_id is not None and monitor.get("id") == monitor_id:
+                bounds = (int(monitor.get("x", 0)), int(monitor.get("y", 0)),
+                          int(monitor.get("width", 0)), int(monitor.get("height", 0)))
+                break
+        if bounds is None:
+            return None
+        at = client.get("at") or [0, 0]
+        size = client.get("size") or [0, 0]
+        x, y, w, h = int(at[0]), int(at[1]), int(size[0]), int(size[1])
+        mx, my, mw, mh = bounds
+        x0, y0 = max(x, mx), max(y, my)
+        x1, y1 = min(x + w, mx + mw), min(y + h, my + mh)
+        w, h = (x1 - x0) & ~1, (y1 - y0) & ~1
+        return {"x": x0, "y": y0, "w": w, "h": h, "monitor": monitor_id}
+
+    @staticmethod
+    def _overlap(a, b):
+        ax, ay, aw, ah = a["x"], a["y"], a["w"], a["h"]
+        bx, by, bw, bh = b["x"], b["y"], b["w"], b["h"]
+        return (ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by)
+
+    def _window_still_authorized(self, clients, monitors):
+        """True only while the captured region still shows the approved window.
+
+        The capture is a fixed screen region (gpu-screen-recorder on Wayland
+        cannot capture a single window without the portal). To keep unrelated
+        desktop content from reaching the phone, the session only continues
+        while the same window is still mapped, on the active workspace, at the
+        exact region that was approved, and no other window is stacked above
+        it over that region.
+        """
+        with self.lock:
+            window = dict(self.window)
+        address = window.get("address") or ""
+        if not address:
+            return False
+        active_spaces = {}
+        for monitor in monitors:
+            active_spaces[monitor.get("id")] = (monitor.get("activeWorkspace") or {}).get("id")
+        target = None
+        for client in clients:
+            if client.get("address") == address:
+                target = client
+                break
+        if target is None or not target.get("mapped", True) or target.get("hidden"):
+            return False
+        if (target.get("class") or "") != (window.get("class") or ""):
+            return False
+        space = (target.get("workspace") or {}).get("id")
+        active = active_spaces.get(target.get("monitor"))
+        if active is not None and space is not None and space != active:
+            return False
+        region = self._window_region(target, monitors)
+        if region is None:
+            return False
+        if (region["x"], region["y"], region["w"], region["h"]) != (
+                window["x"], window["y"], window["w"], window["h"]):
+            # Moved or resized: the approved region no longer is this window.
+            return False
+        target_hist = target.get("focusHistoryID")
+        for client in clients:
+            if client.get("address") == address:
+                continue
+            if not client.get("mapped", True) or client.get("hidden"):
+                continue
+            if client.get("monitor") != target.get("monitor"):
+                continue
+            other_space = (client.get("workspace") or {}).get("id")
+            if active is not None and other_space is not None and other_space != active:
+                continue
+            other = self._window_region(client, monitors)
+            if other is None or not self._overlap(region, other):
+                continue
+            other_hist = client.get("focusHistoryID")
+            if (isinstance(target_hist, int) and isinstance(other_hist, int)
+                    and other_hist < target_hist):
+                # Another window lies above the authorized one over the same
+                # pixels, so the capture would contain that window.
+                return False
+        return True
+
+    def verify_window(self):
+        """End the live capture when the approved window is no longer there."""
+        with self.lock:
+            if not self.active:
+                return
+            now = time.monotonic()
+            if now - self.last_verify < self.VERIFY_INTERVAL:
+                return
+            self.last_verify = now
+        clients = self._clients()
+        monitors = self._monitors()
+        if not self._window_still_authorized(clients, monitors):
+            print("omarchy-remote: live video stopped: approved window is no "
+                  "longer the one visible in the captured region", flush=True)
+            self.stop(quiet=False)
 
     @staticmethod
     def _wake(q):
@@ -2804,15 +3051,21 @@ class LiveSession:
     def state(self, device_id=None):
         with self.lock:
             subscribed = device_id in self.viewers if device_id is not None else False
+            pending = device_id in self.pending if device_id is not None else False
             return {
                 "active": bool(self.active and subscribed),
+                "pending": pending,
                 "owner": device_id if subscribed else (next(iter(self.viewers), "") or ""),
                 "devices": list(self.viewers.keys()),
                 "info": dict(self.info) if subscribed else {},
             }
 
     def reap(self):
+        now = time.monotonic()
         with self.lock:
+            for device_id, entry in list(self.pending.items()):
+                if now - entry["at"] > self.CONSENT_TTL:
+                    self.pending.pop(device_id, None)
             if not self.active:
                 return
             now = time.monotonic()
@@ -2840,6 +3093,7 @@ def live_reaper():
     while True:
         time.sleep(0.7)
         LIVE.reap()
+        run_capture_quiet(LIVE.verify_window)
 
 
 
@@ -3364,7 +3618,10 @@ def presence_writer():
                    # The bar decides which phone a mirror click means from this:
                    # who the session is aimed at and who is actually streaming.
                    "mirror": MIRROR.state(),
-                   "game": GAME_WATCHER.state()}
+                   "game": GAME_WATCHER.state(),
+                   # A phone waiting for the desktop user to allow the live
+                   # view of the playing window (the bar asks allow / deny).
+                   "live": LIVE.presence()}
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as handle:
@@ -4245,8 +4502,11 @@ class Handler(BaseHTTPRequestHandler):
 
         # The phone shares its clipboard with the mirror window while both
         # are live, so Ctrl+C on the phone can be pasted on this computer.
+        # The claim remembers the session generation; the store re-checks it
+        # under the lock so a write that raced a restart cannot cross sessions.
         if path == "/api/mirror/clipboard":
-            if not MIRROR.claim(self.device):
+            allowed, session_generation = MIRROR.claim_generation(self.device)
+            if not allowed:
                 # The body was not read; do not reuse the connection.
                 self.close_connection = True
                 return self._send(409, {"error": "not this device's mirror"})
@@ -4254,8 +4514,12 @@ class Handler(BaseHTTPRequestHandler):
                 body = self._json_body()
             except (ValueError, OverflowError):
                 return self._send(400, {"error": "bad request"})
-            if not MIRROR.adopt_clipboard(body.get("text")):
-                return self._send(400, {"error": "bad clipboard"})
+            problem = MIRROR.adopt_clipboard(self.device, session_generation,
+                                             body.get("text"))
+            if problem:
+                if problem == "bad clipboard":
+                    return self._send(400, {"error": problem})
+                return self._send(409, {"error": problem})
             return self._send(200, {"ok": True})
 
         # The viewer queues one input event; the phone picks them up from the
@@ -4469,13 +4733,30 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/live":
             action = str(body.get("action") or "")
             if action == "start":
-                ok, detail = LIVE.subscribe(self.device)
+                # Nothing is captured until the desktop user allows it: this
+                # only files a consent request and answers pending=true.
+                ok, detail, pending = LIVE.request_subscribe(self.device)
                 if not ok:
                     return self._send(409, {"error": detail})
-                return self._send(200, {"ok": True, "live": LIVE.state(self.device)})
+                return self._send(200, {"ok": True, "pending": pending,
+                                        "live": LIVE.state(self.device)})
             if action == "stop":
                 LIVE.unsubscribe(self.device)
                 return self._send(200, {"ok": True})
+            if action in ("approve", "deny"):
+                # Allow / deny is a desktop decision, never another phone's.
+                if self.device != LOCAL_DEVICE:
+                    return self._send(403, {"error": "viewer only"})
+                target = relay_phone(body.get("device"), self.device)
+                if target is None:
+                    return self._send(404, {"error": "unknown device"})
+                if action == "approve":
+                    ok, detail = LIVE.approve(target)
+                    if not ok:
+                        return self._send(409, {"error": detail})
+                else:
+                    LIVE.deny(target)
+                return self._send(200, {"ok": True, "live": LIVE.state(self.device)})
             return self._send(400, {"error": "unknown action"})
 
         if path == "/api/mirror":
@@ -5143,6 +5424,41 @@ def local_https_request(method, path, payload=None):
     return response.status, parsed
 
 
+def cmd_live(args):
+    """Allow or deny a phone's request to show the playing window here."""
+    devices = phone_devices()
+    if not devices:
+        print(f"{APP}: no phone paired yet — start the service and scan its QR", file=sys.stderr)
+        return 1
+    device_id = choose_device(args.device, devices)
+    if device_id is None and args.device:
+        print(f"{APP}: no phone named or identified by '{args.device}'", file=sys.stderr)
+        return 1
+    if device_id is None and len(devices) == 1:
+        device_id = devices[0]["id"]
+    if device_id is None:
+        device_id = ask_device("Which phone?", devices)
+        if device_id is None:
+            print(f"{APP}: no phone chosen", file=sys.stderr)
+            return 1
+    if not running_pid():
+        print(f"{APP}: service is not running", file=sys.stderr)
+        return 1
+    action = "approve" if args.allow else "deny"
+    try:
+        status, result = local_https_request("POST", "/api/live",
+                                             {"action": action, "device": device_id})
+    except (OSError, ValueError) as error:
+        print(f"{APP}: cannot reach the service: {error}", file=sys.stderr)
+        return 1
+    if status != 200 or not result.get("ok"):
+        print(f"{APP}: could not {action}: {result.get('error', status)}", file=sys.stderr)
+        return 1
+    name = next((d["name"] for d in devices if d["id"] == device_id), "phone")
+    print(f"{APP}: live view {action}d for {name}")
+    return 0
+
+
 def cmd_ring(args):
     """Make one paired phone ring so it can be found."""
     devices = phone_devices()
@@ -5231,6 +5547,12 @@ def main(argv):
     ring_parser = sub.add_parser("ring")
     ring_parser.add_argument("--device", default="",
                              help="phone id or name; asked when several are paired")
+    live_allow = sub.add_parser("live-allow")
+    live_allow.add_argument("--device", default="",
+                            help="phone id or name whose live view is allowed")
+    live_deny = sub.add_parser("live-deny")
+    live_deny.add_argument("--device", default="",
+                           help="phone id or name whose live view is refused")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "start"):
@@ -5250,6 +5572,9 @@ def main(argv):
         return cmd_send(args)
     if args.cmd == "ring":
         return cmd_ring(args)
+    if args.cmd in ("live-allow", "live-deny"):
+        args.allow = args.cmd == "live-allow"
+        return cmd_live(args)
     parser.print_help()
     return 2
 
