@@ -2860,7 +2860,11 @@ GAME_EXCLUDED = (
     "ai.opencode.desktop", "opencode",
 )
 MANGOHUD_DIR = os.path.join(RUNTIME, "mangohud")
-MANGOHUD_ENV = ("no_display,fps,frametime,autostart_log=1,log_interval=500,"
+# MangoHud only starts its logger from the render path, so a hidden display is
+# requested with zero alpha instead of no_display: the HUD draws nothing, but
+# frames are still counted and written to the CSV log.
+MANGOHUD_ENV = ("fps=1,frametime=0,autostart_log=1,log_interval=500,"
+                "alpha=0.0,background_alpha=0.0,text_outline=0,"
                 "output_folder=" + MANGOHUD_DIR)
 GAME = {"active": False, "class": "", "title": "", "address": "", "since": 0}
 
@@ -3160,26 +3164,85 @@ STATS = Stats()
 
 
 def mangohud_available():
-    return bool(shutil.which("mangohud")
-                or os.path.isfile("/usr/share/vulkan/implicit_layer.d/MangoHud.json")
-                or os.path.isfile("/usr/lib/libMangoHud.so")
-                or os.path.isfile("/usr/lib/mangohud/libMangoHud.so"))
+    home = os.path.expanduser("~")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    return bool(
+        shutil.which("mangohud")
+        or os.path.isfile(os.path.join(home, ".local", "bin", "mangohud"))
+        or os.path.isfile(os.path.join(data, "MangoHud", "lib64", "libMangoHud.so"))
+        or os.path.isfile(os.path.join(data, "vulkan", "implicit_layer.d",
+                                       "MangoHud.x86_64.json"))
+        or os.path.isfile("/usr/share/vulkan/implicit_layer.d/MangoHud.json")
+        or os.path.isfile("/usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json")
+        or os.path.isfile("/usr/lib/libMangoHud.so")
+        or os.path.isfile("/usr/lib/mangohud/lib64/libMangoHud.so")
+        or os.path.isfile("/usr/lib/mangohud/libMangoHud.so"))
 
 
-def mangohud_log_fps():
-    """FPS from the newest MangoHud CSV log, only while it is being written."""
+# MangoHud names its CSV after the hooked process. When MANGOHUD=1 is in the
+# session environment, non-game apps that use Vulkan or run through the
+# wrapper can log too; they must not win over the running game's own log.
+MANGOHUD_NON_GAME = (
+    "mpv", "vlc", "celluloid", "totem", "haruna", "helium", "chromium",
+    "chrome", "brave", "vivaldi", "edge", "opera", "firefox", "zen",
+    "librewolf", "waterfox", "floorp", "steam", "steamwebhelper", "heroic",
+    "lutron", "lutris", "bottles", "python", "gpu-screen", "ffmpeg", "obs",
+    "kitty", "alacritty", "foot", "wezterm", "ghostty", "konsole", "code",
+    "zed", "discord", "slack", "telegram", "signal", "obsidian",
+)
+
+
+def mangohud_log_fps(game_class="", game_title=""):
+    """FPS from the MangoHud CSV log of the running game."""
     try:
-        names = [os.path.join(MANGOHUD_DIR, name)
-                 for name in os.listdir(MANGOHUD_DIR) if name.endswith(".csv")]
+        entries = [(os.path.join(MANGOHUD_DIR, name), name)
+                   for name in os.listdir(MANGOHUD_DIR) if name.endswith(".csv")]
     except OSError:
         return None
-    if not names:
+    live = []
+    now = time.time()
+    for path, name in entries:
+        try:
+            if now - os.path.getmtime(path) <= 4.0:
+                live.append((path, name))
+        except OSError:
+            continue
+    if not live:
         return None
-    newest = max(names, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
+
+    def base(name):
+        return name.rsplit("_", 2)[0].lower()
+
+    def is_non_game(name):
+        stem = base(name)
+        return any(stem == term or stem.startswith(term) for term in MANGOHUD_NON_GAME)
+
+    def matches_game(name):
+        stem = base(name)
+        title = (game_title or "").lower()
+        cls = (game_class or "").lower()
+        if "wine" in stem or stem.endswith(".exe"):
+            return True
+        for text in (title, cls):
+            if not text:
+                continue
+            words = [w for w in text.replace("-", " ").split() if len(w) >= 4]
+            if stem in text or any(w in stem for w in words[:4]):
+                return True
+        return False
+
+    candidates = [item for item in live if not is_non_game(item[1])]
+    matching = [item for item in candidates if matches_game(item[1])]
+    if game_class or game_title:
+        # A game is running: never report another app's log as its FPS.
+        pool = matching or candidates
+    else:
+        pool = matching or candidates or live
+    if not pool:
+        return None
+    newest = max(pool, key=lambda item: os.path.getmtime(item[0]))
     try:
-        if time.time() - os.path.getmtime(newest) > 4.0:
-            return None
-        with open(newest, "rb") as handle:
+        with open(newest[0], "rb") as handle:
             handle.seek(0, os.SEEK_END)
             size = handle.tell()
             handle.seek(max(0, size - 4096))
@@ -3231,6 +3294,17 @@ def ensure_mangohud_setup():
             handle.write(config)
     except OSError:
         pass
+    # Apps launched through systemd/uwsm (Steam from the launcher) read the
+    # user manager environment, not Hyprland's: set it for the running session
+    # too so no relogin is needed.
+    if shutil.which("systemctl"):
+        try:
+            subprocess.run(
+                ["systemctl", "--user", "set-environment",
+                 "MANGOHUD=1", "MANGOHUD_CONFIG=" + MANGOHUD_ENV],
+                capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
     autostart = os.path.join(os.path.expanduser("~/.config"), "hypr", "autostart.lua")
     begin, end = "-- >>> omarchy-remote fps", "-- <<< omarchy-remote fps"
     block = (f'{begin}\n'
@@ -3241,13 +3315,16 @@ def ensure_mangohud_setup():
         if os.path.isfile(autostart):
             with open(autostart, encoding="utf-8") as handle:
                 text = handle.read()
-            if "MANGOHUD" not in text.replace(block, ""):
-                if begin in text and end in text:
-                    before = text[:text.index(begin)]
-                    after = text[text.index(end) + len(end):]
-                    updated = before + block + after
-                else:
-                    updated = text.rstrip("\n") + "\n\n" + block + "\n"
+            if begin in text and end in text:
+                before = text[:text.index(begin)]
+                after = text[text.index(end) + len(end):]
+                updated = before + block + after
+            elif "MANGOHUD" in text:
+                # The user configured MangoHud themselves; leave it alone.
+                updated = text
+            else:
+                updated = text.rstrip("\n") + "\n\n" + block + "\n"
+            if updated != text:
                 with open(autostart, "w", encoding="utf-8") as handle:
                     handle.write(updated)
     except OSError:
@@ -3525,8 +3602,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
             data = STATS.snapshot()
-            data["game"] = GAME_WATCHER.state()
-            data["fps"] = mangohud_log_fps()
+            game_state = GAME_WATCHER.state()
+            data["game"] = game_state
+            data["fps"] = mangohud_log_fps(game_state.get("class", ""),
+                                           game_state.get("title", ""))
             data["fpsReady"] = bool(mangohud_available())
             return self._send(200, data)
         if path == "/api/art":

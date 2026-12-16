@@ -126,11 +126,17 @@ the paired connection — no adb, no scrcpy.
   screen by itself: live **FPS**, **CPU / GPU / RAM / disk** usage with
   temperatures (hwmon + `nvidia-smi`), and the computer's volume slider whose
   icons mute on long-press. `GET /api/state` exposes the running game and
-  `GET /api/game` the live stats. FPS is read from **MangoHud**'s CSV log: if
-  the `mangohud` package is installed, the service writes a marked env block to
-  `~/.config/hypr/autostart.lua` and `~/.config/environment.d/` and hides the
-  HUD (`no_display`) so games started after the next shell/Hyprland reload log
-  frames for the phone; without MangoHud the FPS card shows `—`.
+  `GET /api/game` the live stats. FPS is read from **MangoHud**'s CSV log: when
+  MangoHud is present (system package or a per-user install in
+  `~/.local/share/MangoHud` with its Vulkan implicit layer in
+  `~/.local/share/vulkan/implicit_layer.d`), the service writes a marked env
+  block to `~/.config/hypr/autostart.lua` and `~/.config/environment.d/`,
+  exports `MANGOHUD=1` to the running session (`systemctl --user
+  set-environment`) and keeps the HUD invisible (`alpha=0`, no background, no
+  outline) while its logger records frames. Vulkan games (including every
+  Steam/Proton title) then need no launch option; OpenGL-only games can be
+  started with the `mangohud` wrapper (`mangohud %command%` in Steam). Without
+  MangoHud the FPS card shows `—`.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks
