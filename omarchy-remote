@@ -1871,18 +1871,24 @@ class MirrorSession:
     no second port to open.
     """
 
-    # A slow viewer must not make the mirror minutes late: drop the oldest
-    # queued chunks instead of growing without bound.
-    # Roughly ten seconds of chunks at the mirror's usual rate: enough that a
-    # short stall on this side never touches the phone's pace.
+    # Video chunks are never dropped (one missing chunk breaks every later
+    # frame), so the queue is the only allowance for a viewer that falls behind.
+    # Keep it short: at 16 Mbit/s each 64 KiB chunk is about 32 ms, so 48
+    # chunks is roughly 1.5 s of slack. A larger queue used to let a brief
+    # stall turn into seconds of permanent lag.
     MAX_QUEUED = 900
+    MAX_VIDEO_QUEUED = 48
 
     def __init__(self):
-        self.video = queue.Queue(maxsize=self.MAX_QUEUED)
+        self.video = queue.Queue(maxsize=self.MAX_VIDEO_QUEUED)
         self.audio = queue.Queue(maxsize=self.MAX_QUEUED)
         self.input = queue.Queue()
         self.requested = False
         self.streaming = False
+        # The phone's clipboard, pushed by the accessibility service while a
+        # mirror runs; the viewer polls it and puts new text on this computer's
+        # clipboard. id == 0 means "nothing yet".
+        self.clipboard = {"id": 0, "text": ""}
         # Which phone is being mirrored. `target` is who the bar asked for
         # ("" = whoever answers first); `owner` is who actually streams. Both
         # exist so a second paired phone can neither watch nor feed someone
@@ -1960,6 +1966,7 @@ class MirrorSession:
             self.drain("video")
             self.drain("audio")
             self.drain("input")
+            self.clipboard = {"id": 0, "text": ""}
             self.requested = True
             self.streaming = False
             # Keep whatever the (separate) audio connection already reported.
@@ -2023,6 +2030,7 @@ class MirrorSession:
             self.streaming = False
             self.target = ""
             self.owner = ""
+            self.clipboard = {"id": 0, "text": ""}
             self.generation += 1
             viewer, self.viewer = self.viewer, None
         if viewer is not None and viewer.poll() is None:
@@ -2110,6 +2118,15 @@ class MirrorSession:
         if old != new:
             self.audio_epoch += 1
             self.drain("audio")
+
+    def adopt_clipboard(self, text):
+        """Store the phone's current clipboard for the viewer to pick up."""
+        if not isinstance(text, str) or not text or len(text) > 200_000:
+            return False
+        with self.lock:
+            self.clipboard = {"id": time.time_ns(),
+                              "text": text[:200_000]}
+        return True
 
     def claim(self, device_id):
         """True when this device may stream the current session.
@@ -2277,6 +2294,9 @@ class _HeaderLimit:
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "omarchy-remote"
+    # Small replies (input events, audio frames) should leave immediately
+    # instead of waiting on Nagle/delayed-ACK.
+    disable_nagle_algorithm = True
     # Filled in by _require_auth; every authenticated handler knows whose
     # request it is answering.
     device = None
@@ -2506,6 +2526,15 @@ class Handler(BaseHTTPRequestHandler):
             if self.device != LOCAL_DEVICE:
                 return self._send(403, {"error": "viewer only"})
             return self._mirror_audio_out()
+
+        if path == "/api/mirror/clipboard":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            # The phone's clipboard is read only by the local mirror window,
+            # never by a paired phone.
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "viewer only"})
+            return self._send(200, MIRROR.clipboard)
 
         if path == "/api/mirror/input":
             if not self._require_auth(query):
@@ -2990,6 +3019,21 @@ class Handler(BaseHTTPRequestHandler):
             if not MIRROR.claim(self.device):
                 return self._send(409, {"error": "not this device's mirror"})
             return self._mirror_audio_in()
+
+        # The phone shares its clipboard with the mirror window while both
+        # are live, so Ctrl+C on the phone can be pasted on this computer.
+        if path == "/api/mirror/clipboard":
+            if not MIRROR.claim(self.device):
+                # The body was not read; do not reuse the connection.
+                self.close_connection = True
+                return self._send(409, {"error": "not this device's mirror"})
+            try:
+                body = self._json_body()
+            except (ValueError, OverflowError):
+                return self._send(400, {"error": "bad request"})
+            if not MIRROR.adopt_clipboard(body.get("text")):
+                return self._send(400, {"error": "bad clipboard"})
+            return self._send(200, {"ok": True})
 
         # The viewer queues one input event; the phone picks them up from the
         # long-lived GET on the same path.

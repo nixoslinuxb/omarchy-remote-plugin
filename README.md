@@ -33,16 +33,29 @@ the paired connection — no adb, no scrcpy.
 - **Media**: play/pause, next/previous, seek, volume, mute, album art, and a
   player/tab picker. The bar widget and the phone share one service.
 - **Mirror**: shows the phone's screen in its own window and drives it with this
-  computer's mouse and keyboard — click to tap, drag to swipe, type to type.
-  No USB, no adb and no scrcpy: the phone captures its own screen with its
-  hardware H.265 encoder, sends it over the same paired TLS connection, and
-  applies the computer's input through its accessibility service. The window
-  decodes on the GPU when ffmpeg has one (cuda or vaapi). Inside the window:
-  **audio** plays with the picture (Android 10+, when the app allows capture);
-  the round button or **Ctrl+R** **records** to `~/Videos/Phone Mirror/` as one
-  MP4 with video and audio; the ⇄ button switches between the phone's **screen**
-  and its **camera**; and **dropping files** on the window queues them for the
-  phone through the same outbox the Nautilus item uses.
+  computer's mouse and keyboard — click to tap, hold to **long press**, drag to
+  swipe, type to type. No USB, no adb and no scrcpy: the phone captures its own
+  screen with its hardware H.265 encoder, sends it over the same paired TLS
+  connection, and applies the computer's input through its accessibility
+  service. The window decodes on the GPU when ffmpeg has one (cuda or vaapi).
+  Inside the window: **audio** plays with the picture (Android 10+, when the app
+  allows capture); the round button or **Ctrl+R** **records** to
+  `~/Videos/Phone Mirror/` as one MP4 with video and audio; the ⇄ button
+  switches between the phone's **screen** and its **camera**; **Screen off** (or
+  **Ctrl+O**) turns the phone's display panel off while the mirror keeps
+  running, like scrcpy's turn-screen-off; **dropping files** on the window
+  queues them for the phone through the same outbox the Nautilus item uses.
+  Right click is **Back** and middle click is **Home**; the keyboard also sends
+  arrow keys, Tab, Delete, Home/End, Page Up/Down, and Ctrl+C/X/V/A (copy, cut,
+  paste, select all) to the focused text field, with Shift extending a
+  selection. A double tap is two quick taps and the phone recognizes it itself.
+  While a mirror is open the **clipboard syncs both ways** (clips marked
+  sensitive are skipped; `OMARCHY_MIRROR_CLIPBOARD=0` turns it off).
+- **Mirror latency**: the stream is tuned for the shortest path — TCP_NODELAY
+  on the service, a small server-side queue (about 1.5 s of slack) instead of a
+  long buffer, ~32 KiB upload batches, encoders asked for realtime priority and
+  no B-frames, decoder output flushed per frame, and the window drawing on the
+  compositor's frame clock (vsync) instead of a polling timer.
 - **Shortcuts and typing**: the phone lists every Omarchy binding and runs it
   on this computer, and can also send in-app chords such as Ctrl+W or Ctrl+Tab
   to the focused window with `wtype`.
@@ -210,6 +223,11 @@ menu so you pick there.
   computer can read the stream or inject input.
 - The phone pins the certificate fingerprint from the QR code; a wrong pin fails
   during the TLS handshake.
+- **Clipboard while mirroring**: with a mirror open, the phone's accessibility
+  service shares clipboard changes with the mirror window and the window sends
+  computer clipboard changes to the phone. Clips flagged sensitive (passwords,
+  OTPs) are not mirrored. Set `OMARCHY_MIRROR_CLIPBOARD=0` to disable clipboard
+  sync entirely.
 - **Notification access** is granted to the companion app on the phone, not to
   this plugin. Only message-like notifications (or the SMS app's own cards) are
   forwarded; OTPs, bank alerts, and other app notifications are not.

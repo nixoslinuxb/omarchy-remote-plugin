@@ -56,6 +56,11 @@ RECORD_DIR = os.path.join(
 OUTBOX_DIR = os.path.join(
     os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"),
     "omarchy-remote", "outbox")
+# Clipboard auto-sync while mirroring: a change on this computer goes to the
+# phone, a change on the phone comes back. Turn it off with
+# OMARCHY_MIRROR_CLIPBOARD=0.
+CLIPBOARD_SYNC = os.environ.get("OMARCHY_MIRROR_CLIPBOARD", "1") != "0"
+MAX_CLIPBOARD_CHARS = 100_000
 
 
 def log(message):
@@ -77,7 +82,7 @@ def notify(title, body):
         pass
 
 
-def queue_files(paths):
+def queue_files(paths, directory=None):
     """Copy files into the service outbox so the phone picks them up.
 
     The outbox is polled once a second, so a file must never be visible before
@@ -88,7 +93,7 @@ def queue_files(paths):
     """
     import stat as _stat
 
-    directory = OUTBOX_DIR
+    directory = directory or OUTBOX_DIR
     try:
         os.makedirs(directory, mode=0o700, exist_ok=True)
         for folder in (os.path.dirname(directory), directory):
@@ -199,6 +204,109 @@ def stream_info():
         return info if width > 0 and height > 0 else {}
     except (OSError, ValueError, http.client.HTTPException):
         return {}
+
+
+def mirror_owner():
+    """Device id of the phone this mirror session belongs to, or ""."""
+    try:
+        connection, token = local_connection(timeout=4)
+        connection.request("GET", "/api/state", headers={"X-Token": token})
+        response = connection.getresponse()
+        body = json.loads(response.read() or b"{}")
+        connection.close()
+        return str((body.get("mirror") or {}).get("owner") or "")
+    except (OSError, ValueError, http.client.HTTPException):
+        return ""
+
+
+def pc_clipboard_get():
+    """Current text on this computer's clipboard, or None if unavailable."""
+    if not shutil.which("wl-paste"):
+        return None
+    for args in (["wl-paste", "--no-newline", "--type", "text"],
+                 ["wl-paste", "--no-newline"]):
+        try:
+            result = subprocess.run(args, capture_output=True, timeout=1.5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if result.returncode == 0:
+            try:
+                return result.stdout.decode("utf-8")[:MAX_CLIPBOARD_CHARS]
+            except UnicodeDecodeError:
+                continue
+    return None
+
+
+def pc_clipboard_set(text):
+    if not shutil.which("wl-copy"):
+        return False
+    try:
+        return subprocess.run(["wl-copy"], input=text.encode("utf-8"),
+                              timeout=3).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def mirror_clipboard_state():
+    """The phone's clipboard as last reported during this mirror session."""
+    try:
+        connection, token = local_connection(timeout=4)
+        connection.request("GET", "/api/mirror/clipboard", headers={"X-Token": token})
+        response = connection.getresponse()
+        body = json.loads(response.read() or b"{}")
+        connection.close()
+        return int(body.get("id") or 0), str(body.get("text") or "")
+    except (OSError, ValueError, http.client.HTTPException):
+        return 0, ""
+
+
+class ClipboardSync:
+    """Keeps this computer's clipboard and the phone's in step while mirroring.
+
+    Computer -> phone is pushed over the input channel (a "clipboard" event
+    sets the phone's clipboard). Phone -> computer comes from the phone's
+    accessibility service, which can watch the clipboard in the background;
+    the service publishes it for this window, which copies new text with
+    wl-copy. Echoes are suppressed in both directions.
+    """
+
+    def __init__(self, sender, stop_event):
+        self.sender = sender
+        self.stop = stop_event
+        self.last_pc = ""
+        self.last_phone_id = 0
+        self.last_phone_text = ""
+
+    def start(self):
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _run(self):
+        initial = pc_clipboard_get()
+        if initial is not None:
+            self.last_pc = initial
+        self.last_phone_id, self.last_phone_text = mirror_clipboard_state()
+        while not self.stop.is_set():
+            try:
+                self._step()
+            except Exception as error:  # noqa: BLE001 - must not end the sync
+                log(f"clipboard sync error: {error.__class__.__name__}: {error}")
+            self.stop.wait(0.5)
+
+    def _step(self):
+        phone_id, phone_text = mirror_clipboard_state()
+        if phone_id and phone_id != self.last_phone_id:
+            self.last_phone_id = phone_id
+            self.last_phone_text = phone_text
+            if phone_text and phone_text != self.last_pc:
+                if pc_clipboard_set(phone_text):
+                    self.last_pc = phone_text
+                    log("clipboard: phone -> computer")
+        current = pc_clipboard_get()
+        if current is not None and current != self.last_pc:
+            self.last_pc = current
+            if current and current != self.last_phone_text:
+                self.sender.send({"t": "clipboard", "v": current})
+                log("clipboard: computer -> phone")
 
 
 class InputSender:
@@ -595,7 +703,8 @@ class Stream:
                             "hwdownload,format=nv12,format=rgba"]
         else:
             args += ["-vf", f"scale={out_w}:{out_h}:flags=fast_bilinear"]
-        args += ["-pix_fmt", "rgba", "-f", "rawvideo", "pipe:1"]
+        args += ["-pix_fmt", "rgba", "-flush_packets", "1",
+                 "-f", "rawvideo", "pipe:1"]
 
         backend = ("cuda" if "cuda" in accelerators
                    else "vaapi" if "vaapi" in accelerators else "software")
@@ -624,7 +733,7 @@ class Stream:
 
         try:
             while not self.stop.is_set():
-                chunk = response.read(65536)
+                chunk = response.read(262144)
                 if not chunk:
                     break
                 # The recorder wants the same elementary stream ffmpeg is
@@ -785,6 +894,10 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.pressed = False
         self.press_at = (0.0, 0.0)
         self.last_at = (0.0, 0.0)
+        self.longpress_source = 0
+        self.longpress_sent = False
+        self.screen_off = False
+        self.clipboard_sync = None
         self.shown_first_frame = False
         # A phone-shaped window: the real aspect ratio arrives with the first
         # capture report, so start with a common 9:19.5.
@@ -910,8 +1023,15 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.camera_button.set_tooltip_text("Mirror the phone's camera")
         self.camera_button.connect("clicked", lambda _b: self._select_source("camera"))
 
+        self.power_button = Gtk.Button(label="Screen off")
+        self.power_button.add_css_class("source-button")
+        self.power_button.set_tooltip_text(
+            "Turn the phone's display off while mirroring (Ctrl+O)")
+        self.power_button.connect("clicked", lambda _b: self._toggle_screen_off())
+
         group.append(self.screen_button)
         group.append(self.camera_button)
+        group.append(self.power_button)
         overlay.add_overlay(group)
         self._mark_source()
 
@@ -960,9 +1080,14 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
         self.stream.start()
         AUDIO.start()
-        # 8 ms ≈ 125 Hz: fast enough that a 60 or 120 fps stream is drawn as it
-        # arrives instead of being sampled down by the frame timer.
-        GLib.timeout_add(8, self._tick)
+        if CLIPBOARD_SYNC and not self.view_only:
+            self.clipboard_sync = ClipboardSync(self.sender, self.stream.stop)
+            self.clipboard_sync.start()
+        # Draw on the compositor's frame clock so a new frame goes up at the
+        # next vsync instead of waiting for an arbitrary polling timer. Attached
+        # to the window, not the picture: the picture sits on the hidden stack
+        # page until the first frame, and a hidden widget gets no ticks.
+        self.add_tick_callback(self._on_tick)
         self._size_to_device()
         GLib.timeout_add(600, self._keep_above)
 
@@ -1049,7 +1174,9 @@ class MirrorWindow(Gtk.ApplicationWindow):
             return False
         if not paths:
             return False
-        queued = queue_files(paths)
+        owner = mirror_owner()
+        directory = os.path.join(OUTBOX_DIR, owner) if owner else OUTBOX_DIR
+        queued = queue_files(paths, directory)
         if queued:
             notify("Queued for phone",
                    os.path.basename(paths[0]) if queued == 1 else f"{queued} files")
@@ -1197,6 +1324,16 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
     # -- frames -----------------------------------------------------------
 
+    def _on_tick(self, _widget, _clock):
+        return self._tick()
+
+    def _toggle_screen_off(self):
+        if self.view_only:
+            return
+        self.screen_off = not self.screen_off
+        self.power_button.set_label("Screen on" if self.screen_off else "Screen off")
+        self.sender.send({"t": "screen", "on": not self.screen_off})
+
     def _tick(self):
         out_w, out_h = self.stream.size
         if out_w > 0 and out_h > 0:
@@ -1226,24 +1363,70 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
     def _on_motion(self, _controller, x, y):
         self.last_at = (x, y)
+        # Moving past the tap slop means this press is a drag, not a long press.
+        if self.pressed and not self.longpress_sent:
+            if abs(x - self.press_at[0]) + abs(y - self.press_at[1]) > 12:
+                self._cancel_longpress()
 
-    def _on_pressed(self, _gesture, _n, x, y):
+    def _cancel_longpress(self):
+        if self.longpress_source:
+            try:
+                GLib.source_remove(self.longpress_source)
+            except GLib.Error:
+                pass
+            self.longpress_source = 0
+
+    def _longpress_fired(self, x, y):
+        self.longpress_source = 0
+        if not self.pressed or self.longpress_sent or self.view_only:
+            return False
+        point = self._normalize(x, y)
+        if point is None:
+            return False
+        self.longpress_sent = True
+        self.sender.send({"t": "longpress",
+                          "x": round(point[0], 4), "y": round(point[1], 4)})
+        return False
+
+    def _on_pressed(self, gesture, _n, x, y):
         if self.view_only:
             return
+        button = gesture.get_current_button()
+        # Like scrcpy: right click is Back, middle click is Home.
+        if button == 3:
+            self.sender.send({"t": "key", "v": "back"})
+            return
+        if button == 2:
+            self.sender.send({"t": "key", "v": "home"})
+            return
+        if button == 8:
+            self.sender.send({"t": "key", "v": "back"})
+            return
+        if button != 1:
+            return
         self.pressed = True
+        self.longpress_sent = False
         self.press_at = (x, y)
         self.last_at = (x, y)
+        self._cancel_longpress()
+        self.longpress_source = GLib.timeout_add(520, self._longpress_fired, x, y)
 
     def _on_released(self, _gesture, _n, x, y):
         if self.view_only or not self.pressed:
             return
         self.pressed = False
+        self._cancel_longpress()
+        if self.longpress_sent:
+            self.longpress_sent = False
+            return
         start = self._normalize(*self.press_at)
         end = self._normalize(x, y)
         if start is None or end is None:
             return
         distance = abs(x - self.press_at[0]) + abs(y - self.press_at[1])
         if distance < 12:
+            # Sent on every click, so two quick clicks are two taps and Android
+            # recognizes a double tap on its own timing.
             self.sender.send({"t": "tap",
                               "x": round(start[0], 4),
                               "y": round(start[1], 4)})
@@ -1270,27 +1453,57 @@ class MirrorWindow(Gtk.ApplicationWindow):
     def _on_key(self, _controller, keyval, _keycode, state):
         # Ctrl+R toggles recording; the phone must not see it.
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        if ctrl and keyval in (Gdk.KEY_r, Gdk.KEY_R):
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        alt = bool(state & Gdk.ModifierType.ALT_MASK)
+        name = Gdk.keyval_name(keyval) or ""
+        if ctrl and name.lower() == "r":
             self._toggle_record()
+            return True
+        # Ctrl+W / Ctrl+Q close the window: without a title bar there is no
+        # other obvious way out, and the phone keeps Back for Escape.
+        if ctrl and name.lower() in ("w", "q"):
+            self.close()
+            return True
+        # Ctrl+O turns the phone's display off/on, as in scrcpy.
+        if ctrl and name.lower() == "o":
+            self._toggle_screen_off()
             return True
         if self.view_only:
             return False
-        name = Gdk.keyval_name(keyval) or ""
-        control = bool(state & Gdk.ModifierType.CONTROL_MASK)
-        # Ctrl+W / Ctrl+Q close the window: without a title bar there is no
-        # other obvious way out, and the phone keeps Back for Escape.
-        if control and name.lower() in ("w", "q"):
-            self.close()
+        if ctrl and not alt:
+            shortcuts = {"c": "copy", "x": "cut", "v": "paste", "a": "selectall"}
+            action = shortcuts.get(name.lower())
+            if action:
+                self.sender.send({"t": "key", "v": action})
+            # Other Ctrl chords have no accessibility equivalent; swallow them
+            # so the control character never lands in a text field.
             return True
-        special = {"Return": "enter", "KP_Enter": "enter",
-                   "BackSpace": "delete", "Escape": "back"}
+        if alt:
+            return True
+        special = {
+            "Return": "enter", "KP_Enter": "enter",
+            "BackSpace": "delete", "Escape": "back",
+            "Delete": "forwarddelete", "KP_Delete": "forwarddelete",
+            "Tab": "tab", "ISO_Left_Tab": "tab",
+            "Left": "left", "KP_Left": "left",
+            "Right": "right", "KP_Right": "right",
+            "Up": "up", "KP_Up": "up",
+            "Down": "down", "KP_Down": "down",
+            "Home": "home", "KP_Home": "home",
+            "End": "end", "KP_End": "end",
+            "Page_Up": "pageup", "KP_Page_Up": "pageup",
+            "Page_Down": "pagedown", "KP_Page_Down": "pagedown",
+        }
         if name in special:
-            self.sender.send({"t": "key", "v": special[name]})
+            event = {"t": "key", "v": special[name]}
+            if shift:
+                event["shift"] = True
+            self.sender.send(event)
             return True
         text = Gdk.keyval_to_unicode(keyval)
         if text:
             char = chr(text)
-            if char.isprintable():
+            if char.isprintable() and char not in "\r\n\t":
                 self.sender.send({"t": "text", "v": char})
                 return True
         return False
