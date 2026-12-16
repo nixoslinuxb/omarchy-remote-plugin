@@ -120,6 +120,17 @@ the paired connection — no adb, no scrcpy.
   (with a charging mark) and has a **ring** button per phone; `omarchy-remote
   ring --device <phone>` does the same from a terminal. The phone rings and
   vibrates for up to a minute, with a Stop action in its notification.
+- **Game second screen**: when a fullscreen game starts (Steam, Epic/Heroic,
+  native games — any fullscreen window on the active workspace except browsers,
+  video players, terminals and launchers), the phone switches to a second
+  screen by itself: live **FPS**, **CPU / GPU / RAM / disk** usage with
+  temperatures (hwmon + `nvidia-smi`), and the computer's volume slider whose
+  icons mute on long-press. `GET /api/state` exposes the running game and
+  `GET /api/game` the live stats. FPS is read from **MangoHud**'s CSV log: if
+  the `mangohud` package is installed, the service writes a marked env block to
+  `~/.config/hypr/autostart.lua` and `~/.config/environment.d/` and hides the
+  HUD (`no_display`) so games started after the next shell/Hyprland reload log
+  frames for the phone; without MangoHud the FPS card shows `—`.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks

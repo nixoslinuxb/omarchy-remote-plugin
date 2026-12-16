@@ -22,6 +22,7 @@ Usage:
 """
 
 import argparse
+import glob
 import json
 import os
 import queue
@@ -2842,6 +2843,418 @@ def live_reaper():
 
 
 
+# --------------------------------------------------------------------------
+# game second screen: detection, system stats and FPS
+# --------------------------------------------------------------------------
+
+GAME_EXCLUDED = (
+    "helium", "chromium", "chrome", "brave", "edge", "vivaldi", "opera",
+    "thorium", "firefox", "zen", "librewolf", "waterfox", "floorp",
+    "mpv", "vlc", "celluloid", "showtime", "haruna", "totem",
+    "kitty", "alacritty", "foot", "wezterm", "ghostty", "konsole", "xterm",
+    "org.omarchyremote", "omarchyremote", "omarchy", "keepassxc",
+    "steam", "steamwebhelper", "heroic", "lutris", "bottles", "it.mijorus",
+    "nautilus", "org.gnome.nautilus", "org.gnome.console", "org.gnome.terminal",
+    "code", "code-url-handler", "dev.zed.zed", "zenith", "obsidian",
+    "discord", "slack", "telegram", "whatsapp", "signal",
+    "ai.opencode.desktop", "opencode",
+)
+MANGOHUD_DIR = os.path.join(RUNTIME, "mangohud")
+MANGOHUD_ENV = ("no_display,fps,frametime,autostart_log=1,log_interval=500,"
+                "output_folder=" + MANGOHUD_DIR)
+GAME = {"active": False, "class": "", "title": "", "address": "", "since": 0}
+
+
+def _is_excluded_class(cls):
+    low = (cls or "").strip().lower()
+    if not low:
+        return False
+    for name in GAME_EXCLUDED:
+        if low == name or low.startswith(name + ".") or low.startswith(name + "-"):
+            return True
+    return False
+
+
+def _game_like_window(clients, monitors):
+    """The window that looks like a running fullscreen game, or None."""
+    active_spaces = {}
+    bounds = {}
+    for monitor in monitors:
+        space = (monitor.get("activeWorkspace") or {}).get("id")
+        active_spaces[monitor.get("id")] = space
+        bounds[monitor.get("id")] = (
+            int(monitor.get("x", 0)), int(monitor.get("y", 0)),
+            int(monitor.get("width", 0)), int(monitor.get("height", 0)))
+    best = None
+    best_area = 0
+    for client in clients:
+        if not client.get("mapped", True) or client.get("hidden"):
+            continue
+        cls = client.get("class") or ""
+        if _is_excluded_class(cls):
+            continue
+        workspace = (client.get("workspace") or {}).get("id")
+        monitor_id = client.get("monitor")
+        active = active_spaces.get(monitor_id)
+        if active is not None and workspace is not None and workspace != active:
+            continue
+        fullscreen = max(int(client.get("fullscreen") or 0),
+                         int(client.get("fullscreenClient") or 0))
+        at = client.get("at") or [0, 0]
+        size = client.get("size") or [0, 0]
+        w, h = int(size[0] or 0), int(size[1] or 0)
+        area = w * h
+        game_window = fullscreen >= 2
+        if not game_window:
+            # Borderless fullscreen games cover the whole monitor without the
+            # compositor's fullscreen flag.
+            box = bounds.get(monitor_id)
+            if box is not None and box[2] > 0 and box[3] > 0:
+                mx, my, mw, mh = box
+                if (int(at[0]) <= mx and int(at[1]) <= my
+                        and int(at[0]) + w >= mx + mw
+                        and int(at[1]) + h >= my + mh):
+                    game_window = True
+        if not game_window or area < 640 * 360:
+            continue
+        if area > best_area:
+            best = client
+            best_area = area
+    return best
+
+
+class GameWatcher:
+    """Detects a fullscreen game on the active workspace of this computer."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def _json(command):
+        env = None
+        if not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+            hypr = os.path.join(runtime, "hypr")
+            try:
+                candidates = [os.path.join(hypr, name)
+                              for name in os.listdir(hypr)]
+                candidates = [c for c in candidates if os.path.isdir(c)]
+                if candidates:
+                    signature = os.path.basename(max(candidates, key=os.path.getmtime))
+                    env = dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE=signature,
+                               XDG_RUNTIME_DIR=runtime)
+            except OSError:
+                env = None
+        try:
+            out = subprocess.run(command, capture_output=True, text=True, timeout=3,
+                                 env=env).stdout
+            data = json.loads(out or "[]")
+            return data if isinstance(data, list) else []
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return []
+
+    def scan(self):
+        clients = self._json(["hyprctl", "clients", "-j"])
+        monitors = self._json(["hyprctl", "monitors", "-j"])
+        client = _game_like_window(clients, monitors)
+        now = int(time.time())
+        with self.lock:
+            if client is None:
+                was = GAME["active"]
+                GAME.update({"active": False, "class": "", "title": "",
+                             "address": "", "since": 0})
+                return was, False
+            started = GAME.get("since") or now
+            GAME.update({"active": True,
+                         "class": str(client.get("class") or ""),
+                         "title": str(client.get("title") or ""),
+                         "address": str(client.get("address") or ""),
+                         "since": started})
+            return True, True
+
+    def state(self):
+        with self.lock:
+            return dict(GAME)
+
+
+GAME_WATCHER = GameWatcher()
+
+
+def game_watcher():
+    while True:
+        run_capture_quiet(GAME_WATCHER.scan)
+        time.sleep(1.0)
+
+
+def run_capture_quiet(fn, *args):
+    try:
+        return fn(*args)
+    except Exception:  # noqa: BLE001 - the watcher must keep running
+        return None
+
+
+class Stats:
+    """CPU/GPU/RAM/disk usage and temperatures for the game second screen."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.last_cpu = None
+        self.last_gpu = 0.0
+        self.gpu_cache = {}
+        self.hwmon_cache = {}
+
+    @staticmethod
+    def _read(path, default=""):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                return handle.read().strip()
+        except OSError:
+            return default
+
+    def _hwmon(self):
+        """name -> {label: celsius} from /sys/class/hwmon."""
+        result = {}
+        try:
+            entries = sorted(os.listdir("/sys/class/hwmon"))
+        except OSError:
+            return result
+        for entry in entries:
+            base = os.path.join("/sys/class/hwmon", entry)
+            name = self._read(os.path.join(base, "name"))
+            if not name:
+                continue
+            temps = {}
+            for item in sorted(os.listdir(base)):
+                if not item.startswith("temp") or not item.endswith("_input"):
+                    continue
+                raw = self._read(os.path.join(base, item))
+                if not raw:
+                    continue
+                try:
+                    value = int(raw) / 1000.0
+                except ValueError:
+                    continue
+                label = self._read(os.path.join(base, item[:-6] + "_label")) or item
+                temps[label] = round(value, 1)
+            if temps:
+                result[name] = temps
+        return result
+
+    def cpu_percent(self):
+        raw = self._read("/proc/stat")
+        line = raw.splitlines()[0] if raw else ""
+        parts = line.split()
+        if len(parts) < 5:
+            return 0.0
+        values = [int(v) for v in parts[1:9] if v.isdigit()]
+        idle = values[3] + (values[4] if len(values) > 4 else 0)
+        total = sum(values)
+        with self.lock:
+            previous = self.last_cpu
+            self.last_cpu = (idle, total)
+        if previous is None:
+            return 0.0
+        d_idle = idle - previous[0]
+        d_total = total - previous[1]
+        if d_total <= 0:
+            return 0.0
+        return round(max(0.0, min(100.0, 100.0 * (d_total - d_idle) / d_total)), 1)
+
+    def cpu_temp(self):
+        hwmon = self._hwmon()
+        for name in ("k10temp", "zenpower", "coretemp", "cpu_thermal", "cpu-thermal"):
+            temps = hwmon.get(name)
+            if not temps:
+                continue
+            for label in ("Tctl", "Tdie", "Package id 0", "temp1", "Composite"):
+                if label in temps:
+                    return temps[label]
+            return next(iter(temps.values()))
+        return None
+
+    def gpu(self):
+        now = time.monotonic()
+        with self.lock:
+            cached = self.gpu_cache.get("data")
+            if cached is not None and now - self.gpu_cache.get("at", 0) < 0.8:
+                return dict(cached)
+        data = None
+        smi = shutil.which("nvidia-smi")
+        if smi:
+            try:
+                out = subprocess.run(
+                    [smi, "--query-gpu=utilization.gpu,temperature.gpu,memory.used,memory.total",
+                     "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=4).stdout
+                first = out.strip().splitlines()[0] if out.strip() else ""
+                fields = [f.strip() for f in first.split(",")]
+                if len(fields) >= 4 and fields[0]:
+                    data = {"percent": round(float(fields[0]), 1),
+                            "temp": round(float(fields[1]), 1) if fields[1] else None,
+                            "vram_used": round(float(fields[2]) / 1024.0, 1),
+                            "vram_total": round(float(fields[3]) / 1024.0, 1)}
+            except (OSError, ValueError, IndexError, subprocess.SubprocessError):
+                data = None
+        if data is None:
+            # Generic fallback: amdgpu exposes gpu_busy_percent and a hwmon temp.
+            percent = None
+            try:
+                cards = sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent"))
+                if cards:
+                    percent = round(float(self._read(cards[0]) or 0), 1)
+            except ValueError:
+                percent = None
+            temp = None
+            for name, temps in self._hwmon().items():
+                if name in ("amdgpu", "nouveau", "i915", "xe"):
+                    temp = temps.get("edge") or next(iter(temps.values()))
+                    break
+            if percent is not None or temp is not None:
+                data = {"percent": percent, "temp": temp}
+        if data is not None:
+            with self.lock:
+                self.gpu_cache = {"data": dict(data), "at": now}
+        return data
+
+    def ram(self):
+        info = {}
+        for line in self._read("/proc/meminfo").splitlines():
+            parts = line.split()
+            if len(parts) >= 2:
+                info[parts[0].rstrip(":")] = int(parts[1])
+        total = info.get("MemTotal", 0)
+        available = info.get("MemAvailable", 0)
+        if total <= 0:
+            return {"percent": 0.0, "used": 0.0, "total": 0.0}
+        used = max(0, total - available)
+        return {"percent": round(100.0 * used / total, 1),
+                "used": round(used / 1024.0 / 1024.0, 1),
+                "total": round(total / 1024.0 / 1024.0, 1)}
+
+    def disk(self):
+        try:
+            stat = os.statvfs(os.path.expanduser("~"))
+            total = stat.f_blocks * stat.f_frsize
+            free = stat.f_bavail * stat.f_frsize
+        except OSError:
+            return {"percent": 0.0, "used": 0.0, "total": 0.0, "temp": None}
+        used = max(0, total - free)
+        temp = None
+        for name, temps in self._hwmon().items():
+            if "nvme" in name.lower():
+                temp = temps.get("Composite") or next(iter(temps.values()))
+                break
+        return {"percent": round(100.0 * used / total, 1) if total else 0.0,
+                "used": round(used / 1024.0 ** 3, 1),
+                "total": round(total / 1024.0 ** 3, 1),
+                "temp": temp}
+
+    def snapshot(self):
+        return {"cpu": {"percent": self.cpu_percent(), "temp": self.cpu_temp()},
+                "gpu": self.gpu() or {"percent": None, "temp": None},
+                "ram": self.ram(),
+                "disk": self.disk()}
+
+
+STATS = Stats()
+
+
+def mangohud_available():
+    return bool(shutil.which("mangohud")
+                or os.path.isfile("/usr/share/vulkan/implicit_layer.d/MangoHud.json")
+                or os.path.isfile("/usr/lib/libMangoHud.so")
+                or os.path.isfile("/usr/lib/mangohud/libMangoHud.so"))
+
+
+def mangohud_log_fps():
+    """FPS from the newest MangoHud CSV log, only while it is being written."""
+    try:
+        names = [os.path.join(MANGOHUD_DIR, name)
+                 for name in os.listdir(MANGOHUD_DIR) if name.endswith(".csv")]
+    except OSError:
+        return None
+    if not names:
+        return None
+    newest = max(names, key=lambda p: os.path.getmtime(p) if os.path.exists(p) else 0)
+    try:
+        if time.time() - os.path.getmtime(newest) > 4.0:
+            return None
+        with open(newest, "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 4096))
+            tail = handle.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    for line in reversed(tail.splitlines()):
+        parts = line.split(",")
+        if len(parts) >= 2:
+            try:
+                value = float(parts[0])
+            except ValueError:
+                continue
+            if 0.0 <= value <= 1000.0:
+                return round(value, 1)
+    return None
+
+
+def ensure_mangohud_setup():
+    """Quietly make MangoHud log FPS to this service when it is installed.
+
+    The overlay itself stays hidden (no_display); only the CSV log is used.
+    Writes a marked block into ~/.config/hypr/autostart.lua and an env file for
+    future sessions, so games launched from Steam/Heroic or a terminal inherit
+    MANGOHUD=1. Does nothing when MangoHud is not installed.
+    """
+    if not mangohud_available():
+        return False
+    try:
+        os.makedirs(MANGOHUD_DIR, mode=0o700, exist_ok=True)
+    except OSError:
+        return False
+    # Keep the log folder small: remove files older than a day.
+    try:
+        cutoff = time.time() - 86400
+        for name in os.listdir(MANGOHUD_DIR):
+            path = os.path.join(MANGOHUD_DIR, name)
+            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
+                os.unlink(path)
+    except OSError:
+        pass
+    config = f'MANGOHUD=1\nMANGOHUD_CONFIG="{MANGOHUD_ENV}"\n'
+    env_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+                           "environment.d")
+    try:
+        os.makedirs(env_dir, exist_ok=True)
+        with open(os.path.join(env_dir, "90-omarchy-remote-fps.conf"), "w",
+                  encoding="utf-8") as handle:
+            handle.write(config)
+    except OSError:
+        pass
+    autostart = os.path.join(os.path.expanduser("~/.config"), "hypr", "autostart.lua")
+    begin, end = "-- >>> omarchy-remote fps", "-- <<< omarchy-remote fps"
+    block = (f'{begin}\n'
+             f'hl.env("MANGOHUD", "1")\n'
+             f'hl.env("MANGOHUD_CONFIG", "{MANGOHUD_ENV}")\n'
+             f'{end}')
+    try:
+        if os.path.isfile(autostart):
+            with open(autostart, encoding="utf-8") as handle:
+                text = handle.read()
+            if "MANGOHUD" not in text.replace(block, ""):
+                if begin in text and end in text:
+                    before = text[:text.index(begin)]
+                    after = text[text.index(end) + len(end):]
+                    updated = before + block + after
+                else:
+                    updated = text.rstrip("\n") + "\n\n" + block + "\n"
+                with open(autostart, "w", encoding="utf-8") as handle:
+                    handle.write(updated)
+    except OSError:
+        pass
+    return True
+
+
 def mirror_reaper():
     """End the session when the viewer window closes on its own."""
     while True:
@@ -2873,7 +3286,8 @@ def presence_writer():
                    "devices": devices,
                    # The bar decides which phone a mirror click means from this:
                    # who the session is aimed at and who is actually streaming.
-                   "mirror": MIRROR.state()}
+                   "mirror": MIRROR.state(),
+                   "game": GAME_WATCHER.state()}
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as handle:
@@ -3101,8 +3515,20 @@ class Handler(BaseHTTPRequestHandler):
                      else pending_ring(self.device),
                      # Live player video: only the phone that asked learns
                      # the stream geometry.
-                     "live": LIVE.state(self.device)}
+                     "live": LIVE.state(self.device),
+                     # A fullscreen game is running: the phone can show the
+                     # second screen (stats, FPS, volume).
+                     "game": GAME_WATCHER.state()}
             return self._send(200, state)
+
+        if path == "/api/game":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            data = STATS.snapshot()
+            data["game"] = GAME_WATCHER.state()
+            data["fps"] = mangohud_log_fps()
+            data["fpsReady"] = bool(mangohud_available())
+            return self._send(200, data)
         if path == "/api/art":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
@@ -4404,6 +4830,8 @@ def serve(bind, port):
     threading.Thread(target=presence_writer, daemon=True).start()
     threading.Thread(target=mirror_reaper, daemon=True).start()
     threading.Thread(target=live_reaper, daemon=True).start()
+    threading.Thread(target=game_watcher, daemon=True).start()
+    run_capture_quiet(ensure_mangohud_setup)
 
     try:
         httpd.serve_forever()
