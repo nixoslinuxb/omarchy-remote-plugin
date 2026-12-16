@@ -2290,13 +2290,23 @@ class LiveSession:
     """Streams the window of the player now playing to every asking phone.
 
     gpu-screen-recorder captures the player's window region from this
-    computer's display once and NVENC-encodes it; ffmpeg remuxes that stream
-    into Annex-B H.264 with access-unit delimiters and repeats SPS/PPS before
-    every keyframe (so a phone that joins late can configure its decoder),
-    plus ADTS AAC for the player application's own audio. Every subscribed
-    phone receives the same chunks through its own queues. The capture runs
-    while at least one phone is subscribed, and stops when the last one leaves
-    or stops reading for a few seconds.
+    computer's display and NVENC-encodes it; ffmpeg remuxes that stream into
+    Annex-B H.264 with access-unit delimiters and repeats SPS/PPS before every
+    keyframe (so a phone that joins late can configure its decoder), plus ADTS
+    AAC for the player application's own audio. Every approved phone receives
+    the same chunks through its own queues.
+
+    The capture is a fixed screen region (gpu-screen-recorder on Wayland
+    cannot capture one window without the portal), so delivery is strictly
+    gated on the compositor still showing only the approved window there:
+    Hyprland's event socket pauses delivery the moment anything changes on the
+    desktop (workspace switch, focus, move, fullscreen, open/close), and a
+    verifier restarts the capture at the same window's new region (a
+    fullscreen toggle or a move of the approved window) or stops the capture
+    while the approved window is hidden, covered or moved to another workspace.
+    While stopped nothing is captured, so unrelated desktop content can never
+    be encoded or sent. The capture ends when the last subscriber leaves or
+    the approved window stays hidden for too long.
     """
 
     MAX_QUEUED = 120
@@ -2306,6 +2316,9 @@ class LiveSession:
     FPS = 30
     VIDEO_KBPS = 3500
     KEYINT_SECONDS = 2
+    CONSENT_TTL = 120.0       # seconds a desktop approval request stays open
+    PAUSE_LIMIT = 120.0       # seconds a paused (hidden) session is kept
+    VERIFY_INTERVAL = 0.15
     # MPRIS application names that are browsers, mapped to Hyprland window classes.
     BROWSER_CLASSES = {
         "chromium": ("helium", "chromium", "chrome", "brave", "edge", "vivaldi",
@@ -2319,25 +2332,34 @@ class LiveSession:
     }
     SKIP_CLASSES = ("org.omarchyremote",)
 
-    CONSENT_TTL = 120.0       # seconds a desktop approval request stays open
-    VERIFY_INTERVAL = 0.5     # seconds between window-binding checks
-
     def __init__(self):
         self.op_lock = threading.RLock()
         self.lock = threading.Lock()
         self.device = ""
         self.requested = False
         self.active = False
+        # True while the approved window is hidden or covered: the capture is
+        # stopped and nothing is delivered, but the subscription is kept so the
+        # stream resumes when the window is visible again.
+        self.paused = False
+        self.paused_since = 0.0
+        # Chunks are only pushed to phones while delivering is True. Hyprland
+        # events clear it immediately before the verifier even runs.
+        self.delivering = False
         self.info = {}
         self.window = {}
+        self.player = {}
+        self.capture_region = None
         self.viewers = {}
         # Phones waiting for the computer's user to allow the live view:
         # device id -> {"at", "title", "window", "app"}.
         self.pending = {}
         self.generation = 0
+        self.capture_id = 0
         self.started = 0.0
         self.last_activity = 0.0
         self.last_verify = 0.0
+        self.verify_event = threading.Event()
         self.procs = []
         self.fds = []
         self.threads = []
@@ -2471,20 +2493,10 @@ class LiveSession:
                     return name
         return None
 
-    # -- lifecycle ---------------------------------------------------------
+    # -- capture pipeline --------------------------------------------------
 
-    def _start_capture_locked(self, expected=None):
-        """Start the capture pipeline. Caller holds op_lock."""
-        self._stop_locked(quiet=True)
-        player = current_player()
-        if player is None:
-            return False, "Nothing is playing"
-        window = self._window_for(player)
-        if window is None:
-            return False, "The player window is not visible on screen"
-        expected_address = (expected or {}).get("address") or ""
-        if expected_address and window.get("address") != expected_address:
-            return False, "The playing window changed"
+    def _launch_pipeline_locked(self, window, player):
+        """Start capture for one window region. Caller holds op_lock."""
         gsr = shutil.which("gpu-screen-recorder")
         if not gsr or not shutil.which("ffmpeg"):
             return False, "gpu-screen-recorder and ffmpeg are required"
@@ -2545,36 +2557,125 @@ class LiveSession:
         if write_fd is not None:
             os.close(write_fd)
         with self.lock:
-            self.generation += 1
-            gen = self.generation
-            self.requested = True
-            self.active = True
-            self.window = dict(window)
+            self.capture_id += 1
+            capture_id = self.capture_id
+            self.capture_region = (window["x"], window["y"], window["w"], window["h"])
             self.info = {"w": out_w, "h": out_h, "fps": self.FPS, "codec": "h264",
                          "audio": "aac" if audio_app else "",
                          "rate": 48000 if audio_app else 0,
                          "channels": 2 if audio_app else 0,
                          "title": window.get("title") or "",
                          "window": [window["x"], window["y"], window["w"], window["h"]]}
-            self.started = time.monotonic()
-            self.last_activity = self.started
-            self.stats = {"since": int(time.time()), "generation": gen}
             self.procs = [gsr_proc, ff_proc]
             self.fds = [audio_fd] if audio_fd is not None else []
-        feed = threading.Thread(target=self._feed, args=(gsr_proc, ff_proc, gen),
+            self.delivering = True
+            self.paused = False
+            self.paused_since = 0.0
+            self.last_activity = time.monotonic()
+            self.last_verify = self.last_activity
+        feed = threading.Thread(target=self._feed, args=(gsr_proc, ff_proc),
                                 daemon=True)
         video_reader = threading.Thread(
-            target=self._read_pipe, args=(ff_proc.stdout, gen), daemon=True)
+            target=self._read_pipe, args=(ff_proc.stdout, capture_id), daemon=True)
         threads = [feed, video_reader]
         if audio_fd is not None:
             audio_reader = threading.Thread(
-                target=self._read_fd, args=(audio_fd, gen), daemon=True)
+                target=self._read_fd, args=(audio_fd, capture_id), daemon=True)
             threads.append(audio_reader)
             audio_reader.start()
         feed.start()
         video_reader.start()
         with self.lock:
             self.threads = threads
+        return True, "ok"
+
+    def _stop_pipeline_locked(self):
+        """Stop the capture processes without touching subscribers. op_lock."""
+        with self.lock:
+            self.delivering = False
+            self.capture_id += 1
+            procs, self.procs = self.procs, []
+            fds, self.fds = self.fds, []
+            threads, self.threads = self.threads, []
+            self.capture_region = None
+        for process in procs:
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        for process in procs:
+            try:
+                process.wait(timeout=1.5)
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+        for process in procs:
+            for stream in (process.stdin, process.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except (OSError, ValueError):
+                        pass
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        for thread in threads:
+            if thread.is_alive():
+                thread.join(timeout=0.5)
+
+    def _wake_viewers_locked(self):
+        """End every open viewer stream; they reconnect when delivery resumes."""
+        for viewer in self.viewers.values():
+            for attr in ("video", "audio"):
+                q = getattr(viewer, attr)
+                if q is not None:
+                    self._wake(q)
+                    setattr(viewer, attr, None)
+            viewer.video_broken = False
+
+    def _pause_locked(self):
+        """Stop capturing and delivering while the window cannot be verified.
+
+        Everything the capture could send is gated by `delivering` (cleared the
+        moment a Hyprland event arrives); the capture procs are then stopped so
+        no unrelated pixels are even encoded while the approved window is
+        hidden, covered or on another workspace.
+        """
+        with self.lock:
+            self.delivering = False
+            if not self.paused:
+                self.paused = True
+                self.paused_since = time.monotonic()
+            self._wake_viewers_locked()
+            self.last_activity = time.monotonic()
+        self._stop_pipeline_locked()
+
+    def _restart_pipeline_locked(self, window):
+        """Re-capture the same approved window at its new region. op_lock."""
+        with self.lock:
+            self.delivering = False
+            self._wake_viewers_locked()
+        self._stop_pipeline_locked()
+        player = dict(self.player or {})
+        ok, detail = self._launch_pipeline_locked(window, player)
+        if not ok:
+            with self.lock:
+                self.paused = True
+                self.paused_since = time.monotonic()
+            return False, detail
+        with self.lock:
+            self.window = dict(window)
+            self.paused = False
+            self.paused_since = 0.0
+            self.delivering = True
+            self.last_activity = time.monotonic()
+        print(f"omarchy-remote: live video bound to {window['w']}x{window['h']} "
+              f"at {window['x']},{window['y']}", flush=True)
         return True, "ok"
 
     # -- desktop consent ---------------------------------------------------
@@ -2681,19 +2782,38 @@ class LiveSession:
                         self.viewers[device_id] = LiveViewer(
                             device_id, self.MAX_QUEUED, self.MAX_QUEUED)
                     self.last_activity = time.monotonic()
-                    info = dict(self.info)
                     return True, "ok"
-            ok, detail = self._start_capture_locked(expected=expected)
-            if not ok:
-                return False, detail
+            player = current_player()
+            if player is None:
+                return False, "Nothing is playing"
+            window = self._window_for(player)
+            if window is None:
+                return False, "The player window is not visible on screen"
+            if expected_address and window.get("address") != expected_address:
+                return False, "The playing window changed"
             with self.lock:
-                self.viewers[device_id] = LiveViewer(
-                    device_id, self.MAX_QUEUED, self.MAX_QUEUED)
-                self.device = next(iter(self.viewers), "")
-                self.last_activity = time.monotonic()
-                self.last_verify = time.monotonic()
+                self.generation += 1
+                generation = self.generation
+                self.device = device_id
+                self.active = True
+                self.requested = True
+                self.window = dict(window)
+                self.player = {"app": player.get("app") or "",
+                               "title": player.get("title") or ""}
+                self.viewers = {device_id: LiveViewer(
+                    device_id, self.MAX_QUEUED, self.MAX_QUEUED)}
+                self.started = time.monotonic()
+                self.last_activity = self.started
+                self.stats = {"since": int(time.time()), "generation": generation}
+            ok, detail = self._launch_pipeline_locked(window, self.player)
+            if not ok:
+                with self.lock:
+                    self.active = False
+                    self.requested = False
+                    self.viewers = {}
+                return False, detail
             print(f"omarchy-remote: live video for {device_id}: "
-                  f"{self.window['w']}x{self.window['h']} -> "
+                  f"{window['w']}x{window['h']} -> "
                   f"{self.info['w']}x{self.info['h']}"
                   f"{' audio' if self.info['audio'] else ''}", flush=True)
             return True, "ok"
@@ -2736,6 +2856,8 @@ class LiveSession:
         x0, y0 = max(x, mx), max(y, my)
         x1, y1 = min(x + w, mx + mw), min(y + h, my + mh)
         w, h = (x1 - x0) & ~1, (y1 - y0) & ~1
+        if w < 2 or h < 2:
+            return None
         return {"x": x0, "y": y0, "w": w, "h": h, "monitor": monitor_id}
 
     @staticmethod
@@ -2744,21 +2866,22 @@ class LiveSession:
         bx, by, bw, bh = b["x"], b["y"], b["w"], b["h"]
         return (ax < bx + bw and ax + aw > bx and ay < by + bh and ay + ah > by)
 
-    def _window_still_authorized(self, clients, monitors):
-        """True only while the captured region still shows the approved window.
+    def _evaluate_window(self, clients, monitors, window=None):
+        """("ok", current region) if the approved window is the only thing
+        visible there, ("hidden", None) otherwise.
 
-        The capture is a fixed screen region (gpu-screen-recorder on Wayland
-        cannot capture a single window without the portal). To keep unrelated
-        desktop content from reaching the phone, the session only continues
-        while the same window is still mapped, on the active workspace, at the
-        exact region that was approved, and no other window is stacked above
-        it over that region.
+        The approved window is identified by its address, so a fullscreen
+        toggle, move or resize keeps the approval (the capture restarts at the
+        new region). It counts as hidden when it is gone, unmapped, hidden, on
+        another workspace, or another window is stacked above it over its
+        region.
         """
-        with self.lock:
-            window = dict(self.window)
+        if window is None:
+            with self.lock:
+                window = dict(self.window)
         address = window.get("address") or ""
         if not address:
-            return False
+            return "hidden", None
         active_spaces = {}
         for monitor in monitors:
             active_spaces[monitor.get("id")] = (monitor.get("activeWorkspace") or {}).get("id")
@@ -2768,20 +2891,16 @@ class LiveSession:
                 target = client
                 break
         if target is None or not target.get("mapped", True) or target.get("hidden"):
-            return False
+            return "hidden", None
         if (target.get("class") or "") != (window.get("class") or ""):
-            return False
+            return "hidden", None
         space = (target.get("workspace") or {}).get("id")
         active = active_spaces.get(target.get("monitor"))
         if active is not None and space is not None and space != active:
-            return False
+            return "hidden", None
         region = self._window_region(target, monitors)
         if region is None:
-            return False
-        if (region["x"], region["y"], region["w"], region["h"]) != (
-                window["x"], window["y"], window["w"], window["h"]):
-            # Moved or resized: the approved region no longer is this window.
-            return False
+            return "hidden", None
         target_hist = target.get("focusHistoryID")
         for client in clients:
             if client.get("address") == address:
@@ -2801,24 +2920,99 @@ class LiveSession:
                     and other_hist < target_hist):
                 # Another window lies above the authorized one over the same
                 # pixels, so the capture would contain that window.
-                return False
-        return True
+                return "hidden", None
+        return "ok", region
+
+    def _window_still_authorized(self, clients, monitors):
+        """True while the approved window is visible and uncovered."""
+        state, _region = self._evaluate_window(clients, monitors)
+        return state == "ok"
+
+    def invalidate(self):
+        """A compositor event happened: stop delivery until re-verified."""
+        with self.lock:
+            if self.active:
+                self.delivering = False
+                self.last_verify = 0.0
+        self.verify_event.set()
 
     def verify_window(self):
-        """End the live capture when the approved window is no longer there."""
+        """Keep the capture bound to the approved window.
+
+        Called often (and woken immediately by Hyprland events). When the
+        approved window is still the only thing visible in its region the
+        capture runs at that exact region: if the region changed (fullscreen
+        toggle, move, resize) the capture restarts there for the same approved
+        window. While the window is hidden, covered or on another workspace the
+        capture is paused (stopped) so nothing unrelated is encoded or sent;
+        it resumes when the window is visible again.
+        """
         with self.lock:
             if not self.active:
                 return
-            now = time.monotonic()
-            if now - self.last_verify < self.VERIFY_INTERVAL:
+            if not self.viewers:
                 return
-            self.last_verify = now
+            window = dict(self.window)
+            paused = self.paused
+            paused_since = self.paused_since
+            capture_region = self.capture_region
+            running = bool(self.procs)
+        now = time.monotonic()
+        if paused and paused_since and now - paused_since > self.PAUSE_LIMIT:
+            print("omarchy-remote: live video stopped: approved window stayed hidden",
+                  flush=True)
+            self.stop(quiet=False)
+            return
+        # While active, every 0.15 s poll (and every Hyprland event, which resets
+        # last_verify) re-checks the window; while paused a slower poll is
+        # enough to notice when it becomes visible again.
+        if now - self.last_verify < (0.5 if paused else 0.05):
+            return
+        # Query the compositor outside the op_lock so a slow hyprctl call
+        # cannot block subscribe/unsubscribe/stop.
         clients = self._clients()
         monitors = self._monitors()
-        if not self._window_still_authorized(clients, monitors):
-            print("omarchy-remote: live video stopped: approved window is no "
-                  "longer the one visible in the captured region", flush=True)
-            self.stop(quiet=False)
+        with self.op_lock:
+            with self.lock:
+                if not self.active or self.window.get("address") != window.get("address"):
+                    return
+                self.last_verify = now
+            state, region = self._evaluate_window(clients, monitors, window)
+            with self.lock:
+                if not self.active or self.window.get("address") != window.get("address"):
+                    return
+                running = bool(self.procs)
+                current = self.capture_region
+            if state == "hidden":
+                with self.lock:
+                    continue_paused = self.paused
+                if not continue_paused or running:
+                    if not continue_paused:
+                        print("omarchy-remote: live video paused: approved window is "
+                              "hidden or covered", flush=True)
+                    self._pause_locked()
+                else:
+                    with self.lock:
+                        self.last_activity = time.monotonic()
+                return
+            wanted_region = (region["x"], region["y"], region["w"], region["h"])
+            if not running or current != wanted_region:
+                new_window = dict(window)
+                new_window.update({"x": region["x"], "y": region["y"],
+                                   "w": region["w"], "h": region["h"],
+                                   "monitor": region["monitor"]})
+                ok, detail = self._restart_pipeline_locked(new_window)
+                if not ok:
+                    self._pause_locked()
+                else:
+                    with self.lock:
+                        self.last_activity = time.monotonic()
+                return
+            with self.lock:
+                self.paused = False
+                self.paused_since = 0.0
+                self.delivering = True
+                self.last_activity = time.monotonic()
 
     @staticmethod
     def _wake(q):
@@ -2839,6 +3033,9 @@ class LiveSession:
             was = self.active
             self.active = False
             self.requested = False
+            self.paused = False
+            self.paused_since = 0.0
+            self.delivering = False
             self.generation += 1
             viewers, self.viewers = self.viewers, {}
             for viewer in viewers.values():
@@ -2848,39 +3045,9 @@ class LiveSession:
                 viewer.audio = None
             self.info = {}
             self.window = {}
-            procs, self.procs = self.procs, []
-            fds, self.fds = self.fds, []
-            threads, self.threads = self.threads, []
+            self.player = {}
             self.device = ""
-        for process in procs:
-            if process.poll() is None:
-                try:
-                    process.terminate()
-                except OSError:
-                    pass
-        for process in procs:
-            try:
-                process.wait(timeout=1.5)
-            except (subprocess.TimeoutExpired, OSError):
-                try:
-                    process.kill()
-                except OSError:
-                    pass
-        for process in procs:
-            for stream in (process.stdin, process.stdout):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except (OSError, ValueError):
-                        pass
-        for fd in fds:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        for thread in threads:
-            if thread.is_alive():
-                thread.join(timeout=0.5)
+        self._stop_pipeline_locked()
         if was and not quiet:
             print("omarchy-remote: live video stopped", flush=True)
         return was
@@ -2894,7 +3061,7 @@ class LiveSession:
     def open_video(self, device_id):
         """Create a fresh video queue for one phone's stream request."""
         with self.lock:
-            if not self.active:
+            if not self.active or self.paused or not self.procs:
                 return None, 0, {}
             viewer = self.viewers.get(device_id)
             if viewer is None:
@@ -2914,7 +3081,7 @@ class LiveSession:
 
     def open_audio(self, device_id):
         with self.lock:
-            if not self.active:
+            if not self.active or self.paused or not self.procs:
                 return None, 0, {}
             viewer = self.viewers.get(device_id)
             if viewer is None:
@@ -2940,7 +3107,7 @@ class LiveSession:
     # -- streaming -----------------------------------------------------------
 
     @staticmethod
-    def _feed(gsr_proc, ff_proc, gen):
+    def _feed(gsr_proc, ff_proc):
         """Pass gpu-screen-recorder's matroska output into ffmpeg."""
         source = gsr_proc.stdout
         try:
@@ -2981,31 +3148,34 @@ class LiveSession:
             except (OSError, ValueError):
                 pass
 
-    def _read_pipe(self, reader, gen):
+    def _read_pipe(self, reader, capture_id):
         try:
             while True:
                 chunk = reader.read(65536)
                 if not chunk:
                     break
-                self._push_video(chunk, gen)
+                self._push_video(chunk, capture_id)
         except (OSError, ValueError, AttributeError):
             pass
 
-    def _read_fd(self, fd, gen):
+    def _read_fd(self, fd, capture_id):
         try:
             while True:
                 chunk = os.read(fd, 32768)
                 if not chunk:
                     break
-                self._push_audio(chunk, gen)
+                self._push_audio(chunk, capture_id)
         except OSError:
             pass
 
-    def _push_video(self, chunk, gen):
+    def _push_video(self, chunk, capture_id):
         if not chunk:
             return
         with self.lock:
-            if not self.active or self.generation != gen:
+            if (not self.active or not self.delivering or self.paused
+                    or self.capture_id != capture_id):
+                # Between a compositor event and the verifier there may be a
+                # chunk from the old capture: drop it, never deliver it.
                 return
             for viewer in self.viewers.values():
                 q = viewer.video
@@ -3022,11 +3192,12 @@ class LiveSession:
                     viewer.video_broken = True
                     self._wake(q)
 
-    def _push_audio(self, chunk, gen):
+    def _push_audio(self, chunk, capture_id):
         if not chunk:
             return
         with self.lock:
-            if not self.active or self.generation != gen:
+            if (not self.active or not self.delivering or self.paused
+                    or self.capture_id != capture_id):
                 return
             for viewer in self.viewers.values():
                 q = viewer.audio
@@ -3055,6 +3226,7 @@ class LiveSession:
             return {
                 "active": bool(self.active and subscribed),
                 "pending": pending,
+                "paused": bool(self.paused),
                 "owner": device_id if subscribed else (next(iter(self.viewers), "") or ""),
                 "devices": list(self.viewers.keys()),
                 "info": dict(self.info) if subscribed else {},
@@ -3068,7 +3240,6 @@ class LiveSession:
                     self.pending.pop(device_id, None)
             if not self.active:
                 return
-            now = time.monotonic()
             if not self.viewers:
                 kill = (now - self.last_activity > self.VIEWER_GRACE
                         and now - self.started > self.START_GRACE)
@@ -3093,7 +3264,71 @@ def live_reaper():
     while True:
         time.sleep(0.7)
         LIVE.reap()
+
+
+# Events that can change what is visible in the captured region. Any of them
+# stops delivery at once; the verifier then re-checks the approved window.
+HYPR_EVENT_IGNORE = {
+    "openlayer", "closelayer", "submap", "bell", "notify", "screencast",
+    "configreloaded", "windowtitle", "windowtitlev2",
+}
+
+
+def live_verify_loop():
+    """Wakes on Hyprland events and at a short interval to keep the capture
+    bound to the approved window."""
+    while True:
+        LIVE.verify_event.wait(0.15)
+        LIVE.verify_event.clear()
         run_capture_quiet(LIVE.verify_window)
+
+
+def hypr_event_loop():
+    """Subscribes to Hyprland's event socket and invalidates live delivery the
+    moment anything happens on the desktop."""
+    while True:
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")
+        hypr = os.path.join(runtime, "hypr")
+        socket_path = None
+        try:
+            dirs = [os.path.join(hypr, name) for name in os.listdir(hypr)
+                    if os.path.isdir(os.path.join(hypr, name))]
+            if dirs:
+                signature = os.path.basename(max(dirs, key=os.path.getmtime))
+                socket_path = os.path.join(hypr, signature, ".socket2.sock")
+        except OSError:
+            socket_path = None
+        if not socket_path or not os.path.exists(socket_path):
+            time.sleep(2.0)
+            continue
+        connection = None
+        try:
+            connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            connection.settimeout(5.0)
+            connection.connect(socket_path)
+            buffer = b""
+            while True:
+                try:
+                    data = connection.recv(4096)
+                except socket.timeout:
+                    continue
+                if not data:
+                    break
+                buffer += data
+                while b"\n" in buffer:
+                    line, buffer = buffer.split(b"\n", 1)
+                    name = line.split(b">>", 1)[0].decode("utf-8", "replace")
+                    if name and name not in HYPR_EVENT_IGNORE:
+                        LIVE.invalidate()
+        except OSError:
+            pass
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+            time.sleep(1.0)
 
 
 
@@ -4232,11 +4467,17 @@ class Handler(BaseHTTPRequestHandler):
         self._write_chunk((json.dumps(header) + "\n").encode())
         try:
             while LIVE.active and LIVE.generation == generation:
+                if LIVE.paused:
+                    break
                 try:
                     chunk = q.get(timeout=0.5)
                 except queue.Empty:
                     continue
                 if chunk is None:
+                    break
+                # Re-check under the gate: a compositor event may have paused
+                # delivery after the chunk was queued. Never send it then.
+                if not LIVE.delivering or LIVE.paused or LIVE.capture_id == 0:
                     break
                 self._write_chunk(chunk)
                 LIVE.touch(self.device)
@@ -5190,6 +5431,8 @@ def serve(bind, port):
     threading.Thread(target=presence_writer, daemon=True).start()
     threading.Thread(target=mirror_reaper, daemon=True).start()
     threading.Thread(target=live_reaper, daemon=True).start()
+    threading.Thread(target=live_verify_loop, daemon=True).start()
+    threading.Thread(target=hypr_event_loop, daemon=True).start()
     threading.Thread(target=game_watcher, daemon=True).start()
     run_capture_quiet(ensure_mangohud_setup)
 

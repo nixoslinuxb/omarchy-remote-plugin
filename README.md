@@ -45,12 +45,19 @@ the paired connection — no adb, no scrcpy.
   the capture (or `omarchy-remote live-allow --device <phone>` from a terminal).
   Each subscriber is approved separately, and the approval is tied to the
   window it named — if the video changed by the time the user answers, the
-  phone has to ask again. **The capture stays bound to that window**: while the
-  stream runs the service checks that the approved window is still mapped, on
-  the active workspace, at the exact region that was approved, and that no
-  other window is stacked above it over that region; the moment that stops
-  being true the capture ends. Application audio is only included while the
-  approved window is the application's only visible window. **Several phones
+  phone has to ask again. **The capture stays bound to that window**: delivery
+  is gated on the compositor still showing only the approved window in the
+  captured region. Hyprland's event socket pauses delivery the moment anything
+  changes on the desktop (workspace switch, focus, move, fullscreen, open or
+  close); the verifier then checks that the approved window is still mapped,
+  on the active workspace and with no other window stacked above it over its
+  region. If the window is still visible (a fullscreen toggle, a move or a
+  resize) the capture restarts at that same window's new region and the phones
+  resume with a fresh stream; if it is hidden, covered or on another workspace
+  the capture is stopped so nothing unrelated is encoded or sent, and it
+  resumes when the window is visible again. The phone shows "Live view paused"
+  meanwhile. Application audio is only included while the approved window is
+  the application's only visible window. **Several phones
   can watch at the same time**: the window is captured once and fanned out to
   each approved phone through its own queues, with SPS/PPS repeated before
   every keyframe so a phone joining late starts within one keyframe interval.
