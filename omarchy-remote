@@ -566,7 +566,7 @@ POINTER_CLOSED = threading.Event()
 
 def _pointer_bin():
     """Prefer the pointer daemon next to this script (plugin install)."""
-    here = os.path.dirname(os.path.abspath(__file__))
+    here = os.path.dirname(os.path.realpath(__file__))
     sibling = os.path.join(here, "omarchy-remote-pointer")
     if os.path.exists(sibling):
         return sibling
@@ -1897,9 +1897,9 @@ def touch_client():
 # mirror
 # --------------------------------------------------------------------------
 
-MIRROR_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+MIRROR_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                           "omarchy-mirror")
-MIRROR_VIEW_BIN = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+MIRROR_VIEW_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                "omarchy-mirror-view")
 
 
@@ -4336,7 +4336,7 @@ def cmd_start(args):
     # Spawn a fresh process instead of forking: keep the Gio/D-Bus connection clean.
     log = open(LOG_FILE, "ab", buffering=0)
     process = subprocess.Popen(
-        [sys.executable, os.path.abspath(__file__), "_serve",
+        [sys.executable, os.path.realpath(__file__), "_serve",
          "--port", str(args.port), "--bind", bind],
         stdin=subprocess.DEVNULL, stdout=log, stderr=log,
         start_new_session=True, close_fds=True)
@@ -4443,7 +4443,7 @@ def cmd_send(args):
         print(f"{APP}: queued {len(queued)} files for {name}")
     # Nudge the service awake so the phone picks the queue up on its next poll.
     if not running_pid():
-        subprocess.run([sys.executable, os.path.abspath(__file__), "start"],
+        subprocess.run([sys.executable, os.path.realpath(__file__), "start"],
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        start_new_session=True)
     return 0
