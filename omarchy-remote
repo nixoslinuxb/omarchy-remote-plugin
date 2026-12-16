@@ -2547,9 +2547,7 @@ class LiveSession:
             with self.lock:
                 self.viewers[device_id] = LiveViewer(
                     device_id, self.MAX_QUEUED, self.MAX_QUEUED)
-                self.device = device_id
-                if self.device == "":
-                    self.device = device_id
+                self.device = next(iter(self.viewers), "")
                 self.last_activity = time.monotonic()
             print(f"omarchy-remote: live video for {device_id}: "
                   f"{self.window['w']}x{self.window['h']} -> "
@@ -2818,19 +2816,20 @@ class LiveSession:
                 return
             now = time.monotonic()
             if not self.viewers:
-                idle = now - self.last_activity
-                kill = idle > self.VIEWER_GRACE and now - self.started > self.START_GRACE
+                kill = (now - self.last_activity > self.VIEWER_GRACE
+                        and now - self.started > self.START_GRACE)
             else:
-                kill = False
-                if now - self.last_activity > self.VIEWER_GRACE:
-                    kill = True
-        if kill:
-            with self.op_lock:
-                with self.lock:
-                    if self.active and not self.viewers:
-                        self._stop_locked(quiet=False)
-                    elif self.active and time.monotonic() - self.last_activity > self.VIEWER_GRACE:
-                        self._stop_locked(quiet=False)
+                kill = now - self.last_activity > self.VIEWER_GRACE
+        if not kill:
+            return
+        with self.op_lock:
+            with self.lock:
+                if not self.active:
+                    return
+                if time.monotonic() - self.last_activity <= self.VIEWER_GRACE:
+                    return
+            # _stop_locked takes self.lock itself; never call it while holding it.
+            self._stop_locked(quiet=False)
 
 
 LIVE = LiveSession()
@@ -3465,6 +3464,9 @@ class Handler(BaseHTTPRequestHandler):
             ctype = "audio/aac"
             closer = lambda: LIVE.close_audio(self.device, q)
         self._begin_chunked(ctype)
+        # A viewer that vanished without closing (phone force-stopped) would
+        # otherwise let the write block for ever and keep the capture alive.
+        self.connection.settimeout(10)
         self._write_chunk((json.dumps(header) + "\n").encode())
         try:
             while LIVE.active and LIVE.generation == generation:
