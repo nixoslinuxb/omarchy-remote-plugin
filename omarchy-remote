@@ -610,7 +610,16 @@ def safe_filename(name, fallback="file"):
     return name
 
 
-def safe_relative_parts(raw, limit=32):
+# An outbox item id is the relative path the phone lists, downloads and
+# acknowledges. Download and ack reject ids above these limits, so publishing
+# has to apply exactly the same rules to the final id (including the file name
+# and any collision suffix): a file that cannot be acknowledged would sit in
+# the recipient's outbox forever and keep counting against its quota.
+OUTBOX_ID_MAX_CHARS = 1024
+OUTBOX_ID_MAX_PARTS = 32
+
+
+def safe_relative_parts(raw, limit=OUTBOX_ID_MAX_PARTS):
     """Split a phone-supplied relative path into safe segments, or None.
 
     Folder uploads carry their folder and subfolders as one relative path. Every
@@ -620,7 +629,7 @@ def safe_relative_parts(raw, limit=32):
     if not isinstance(raw, str):
         return None
     raw = raw.replace("\\", "/").strip("/")
-    if not raw or len(raw) > 1024:
+    if not raw or len(raw) > OUTBOX_ID_MAX_CHARS:
         return None
     parts = []
     for piece in raw.split("/"):
@@ -1668,18 +1677,31 @@ def publish_outbox_temp(directory, temporary, name, parts=None):
     subfolders of the outbox (folder sends) and the returned name is then the
     relative path.
     """
+    parts = list(parts or [])
+    # Refuse before creating any directory: a folder send with too many
+    # components could never be listed, downloaded and acknowledged as one id.
+    if len(parts) + 1 > OUTBOX_ID_MAX_PARTS:
+        raise OSError("folder path has too many components")
+    prefix = "/".join(parts) + "/" if parts else ""
+    # Leave room for the longest collision suffix (up to "-9999") so the check
+    # holds for the final published id, not just the first candidate, before
+    # any directory is created.
+    if len(prefix) + len(name) + 5 > OUTBOX_ID_MAX_CHARS:
+        raise OSError("folder path is too long")
     target_dir = os.path.join(directory, *parts) if parts else directory
     if parts:
         os.makedirs(target_dir, mode=0o700, exist_ok=True)
-    prefix = "/".join(parts) + "/" if parts else ""
     stem, dot, ext = name.rpartition(".")
     counter = 0
     while counter < 10000:
         suffix = f"-{counter}" if counter else ""
         candidate = (stem + suffix + dot + ext) if dot else (name + suffix)
+        full_id = prefix + candidate
+        if len(full_id) > OUTBOX_ID_MAX_CHARS:
+            raise OSError("folder path is too long")
         try:
             os.link(temporary, os.path.join(target_dir, candidate))
-            return prefix + candidate
+            return full_id
         except FileExistsError:
             counter += 1
     raise OSError("too many files with the same name")
@@ -2858,6 +2880,15 @@ class Handler(BaseHTTPRequestHandler):
             relay = relay_phone(relay_name, self.device)
             if relay is None:
                 return self._send(404, {"error": "unknown device"})
+            # The complete id (folders + file name) must fit the outbox id
+            # limits from the start; a later collision suffix is checked again
+            # when the file is published.
+            if parts:
+                full_id = "/".join(parts + [name])
+                if (len(parts) + 1 > OUTBOX_ID_MAX_PARTS
+                        or len(full_id) > OUTBOX_ID_MAX_CHARS):
+                    self.close_connection = True
+                    return self._send(400, {"error": "path too long"})
             return self._relay_upload(relay, name, length, parts)
 
         try:
@@ -2910,6 +2941,11 @@ class Handler(BaseHTTPRequestHandler):
         has an absolute deadline on top of the per-read timeout, so trickling
         bytes cannot keep a worker forever.
         """
+        if parts and (len(parts) + 1 > OUTBOX_ID_MAX_PARTS
+                      or len("/".join(parts + [name])) > OUTBOX_ID_MAX_CHARS):
+            # Already checked by _upload; keep the helper safe on its own.
+            self.close_connection = True
+            return self._send(400, {"error": "path too long"})
         verdict = relay_reserve(relay, length)
         if verdict == "too_large":
             self.close_connection = True
