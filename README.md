@@ -137,7 +137,10 @@ the paired connection — no adb, no scrcpy.
   paths exist: the computer can relay the share, or the sender can tap the
   bolt on a phone's row to send **directly** to that phone (P2P) once both
   phones have the listener up; the computer only introduces them (address,
-  certificate pin and a short-lived token) and never carries the bytes. Shared
+  certificate pin and a single-use token) and never carries the bytes. The
+  token is consumed atomically on verification, both phones must still be
+  paired at that moment, and unpairing either phone drops its endpoint and
+  every outstanding introduction that names it. Shared
   clipboard text is an **offer**: the target phone shows who sent it and only
   writes it to its clipboard when accepted, so a paired sender cannot replace
   someone's clipboard silently. A shared file waits in the target's outbox

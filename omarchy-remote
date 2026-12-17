@@ -978,8 +978,29 @@ def p2p_endpoint(device_id):
         return dict(entry)
 
 
+def _p2p_peers_exist(sender, target):
+    """True only while both phones are still paired with this computer."""
+    if sender == LOCAL_DEVICE or target == LOCAL_DEVICE:
+        return False
+    devices = read_devices()
+    return sender in devices and target in devices
+
+
+def p2p_revoke(device_id):
+    """Drop every direct-sharing endpoint and outstanding introduction that
+    involves a device being unpaired, so a grant issued before the unpair can
+    never be verified."""
+    with P2P_LOCK:
+        P2P_ENDPOINTS.pop(device_id, None)
+        for key, value in list(P2P_TOKENS.items()):
+            if value.get("from") == device_id or value.get("to") == device_id:
+                P2P_TOKENS.pop(key, None)
+
+
 def p2p_intro(sender, target):
     """Hand one phone the address, pin and one-use token for another phone."""
+    if not _p2p_peers_exist(sender, target):
+        return None
     endpoint = p2p_endpoint(target)
     if endpoint is None:
         return None
@@ -998,7 +1019,12 @@ def p2p_intro(sender, target):
 
 
 def p2p_verify(token, recipient):
-    """Who is allowed to talk to this recipient, or None when the token fails."""
+    """Who is allowed to talk to this recipient, or None when the token fails.
+
+    The grant is one-use: the token is consumed under P2P_LOCK while both peers
+    are still paired, so the same introduction cannot be verified twice and an
+    introduction issued before either phone was unpaired is refused.
+    """
     if not isinstance(token, str) or not token:
         return None
     with P2P_LOCK:
@@ -1008,7 +1034,11 @@ def p2p_verify(token, recipient):
         if time.time() - entry.get("at", 0) > P2P_TOKEN_TTL:
             P2P_TOKENS.pop(token, None)
             return None
-        sender = entry["from"]
+        sender = entry.get("from") or ""
+        if not _p2p_peers_exist(sender, recipient):
+            P2P_TOKENS.pop(token, None)
+            return None
+        P2P_TOKENS.pop(token, None)
     names = {d["id"]: d["name"] for d in phone_devices()}
     return {"from": sender, "fromName": names.get(sender, "Phone")}
 
@@ -5212,6 +5242,16 @@ class Handler(BaseHTTPRequestHandler):
                 devices = read_devices()
                 devices.pop(device_id, None)
                 write_devices(devices)
+            # Direct-sharing grants issued before the unpair must not survive
+            # it: drop the endpoint and every outstanding introduction that
+            # names this phone as sender or recipient, and its TLS material.
+            p2p_revoke(device_id)
+            for cert_path, key_path in (p2p_cert_paths(device_id),):
+                for path in (cert_path, key_path):
+                    try:
+                        os.unlink(path)
+                    except OSError:
+                        pass
             for leftover in (device_notifications_file(device_id),
                              device_actions_file(device_id),
                              device_clipboard(device_id),
