@@ -2440,8 +2440,12 @@ class LiveSession:
         only the player window.
         """
         clients = self._clients()
-        monitors = self._monitors()
         layers = self._layers()
+        # Monitors last: solitaryBlockedBy is the session-lock evidence and
+        # must be as fresh as possible for approval.
+        monitors = self._monitors()
+        if self._lock_state(monitors) != "unlocked":
+            return None
         active_spaces = set()
         for monitor in monitors:
             space = (monitor.get("activeWorkspace") or {}).get("id")
@@ -2964,19 +2968,54 @@ class LiveSession:
                     return surface.get("namespace") or "layer"
         return None
 
+    @staticmethod
+    def _lock_state(monitors):
+        """The session-lock state according to the compositor's monitors.
+
+        Returns "locked", "unlocked" or "unknown". Hyprland renders an
+        ext-session-lock screen separately from the layer-shell list and
+        reports an active lock as "LOCK" in a monitor's solitaryBlockedBy
+        (the same evidence `omarchy-hyprland-session-locked` uses). A monitor
+        whose blocker list contains "WORKSPACE" stops before the lock check
+        and is no evidence either way; missing, malformed or all-unreadable
+        monitor data is "unknown". Callers must treat anything other than
+        "unlocked" as covering the screen.
+        """
+        if not isinstance(monitors, list) or not monitors:
+            return "unknown"
+        readable = False
+        for monitor in monitors:
+            if not isinstance(monitor, dict):
+                return "unknown"
+            blockers = monitor.get("solitaryBlockedBy")
+            if not isinstance(blockers, list):
+                return "unknown"
+            if not all(isinstance(blocker, str) for blocker in blockers):
+                return "unknown"
+            if "LOCK" in blockers:
+                return "locked"
+            if "WORKSPACE" not in blockers:
+                readable = True
+        return "unlocked" if readable else "unknown"
+
     def _evaluate_window(self, clients, monitors, window=None, layers=None):
         """("ok", current region) if the approved window is the only thing
         visible there, ("hidden", None) otherwise.
 
         The approved window is identified by its address, so a fullscreen
         toggle, move or resize keeps the approval (the capture restarts at the
-        new region). It counts as hidden when it is gone, unmapped, hidden, on
-        another workspace, another window is stacked above it over its region,
-        or a visible layer-shell surface in the top/overlay layer is drawn
-        above it over its region (a layer overlay can stay open when the
-        stream tries to resume). `layers=None` skips the layer check (tests
-        that only exercise client stacking); production passes `_layers()`.
+        new region). It counts as hidden when the session lock is locked or
+        its state is unknown (Hyprland can draw the lock screen in place of
+        the window without listing it as a layer), when the window is gone,
+        unmapped, hidden, on another workspace, another window is stacked
+        above it over its region, or a visible layer-shell surface in the
+        top/overlay layer is drawn above it over its region (a layer overlay
+        can stay open when the stream tries to resume). `layers=None` skips
+        the layer check (tests that only exercise client stacking);
+        production passes `_layers()`.
         """
+        if self._lock_state(monitors) != "unlocked":
+            return "hidden", None
         if window is None:
             with self.lock:
                 window = dict(self.window)
@@ -3076,8 +3115,10 @@ class LiveSession:
         # Query the compositor outside the op_lock so a slow hyprctl call
         # cannot block subscribe/unsubscribe/stop.
         clients = self._clients()
-        monitors = self._monitors()
         layers = self._layers()
+        # Monitors last: solitaryBlockedBy is the session-lock evidence and
+        # must be fresh when the verifier decides to resume or keep running.
+        monitors = self._monitors()
         with self.op_lock:
             with self.lock:
                 if not self.active or self.window.get("address") != window.get("address"):
@@ -3460,7 +3501,12 @@ GAME_EXCLUDED = (
     "discord", "slack", "telegram", "whatsapp", "signal",
     "ai.opencode.desktop", "opencode",
 )
-MANGOHUD_DIR = os.path.join(RUNTIME, "mangohud")
+# MangoHud writes its CSV log here, not under RUNTIME: Steam Linux Runtime /
+# umu (Heroic, Steam Proton) runs the game in a container that does not share
+# /run/user/<uid>/omarchy-remote, so a log folder in the runtime directory is
+# silently unwritable for Wine games and their FPS never appeared. The state
+# directory under $HOME is visible inside those containers.
+MANGOHUD_DIR = os.path.join(STATE_DIR, "mangohud")
 # MangoHud only starts its logger from the render path, so a hidden display is
 # requested with zero alpha instead of no_display: the HUD draws nothing, but
 # frames are still counted and written to the CSV log.

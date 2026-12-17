@@ -49,10 +49,15 @@ the paired connection — no adb, no scrcpy.
   is gated on the compositor still showing only the approved window in the
   captured region. Hyprland's event socket pauses delivery the moment anything
   changes on the desktop (workspace switch, focus, move, fullscreen, open or
-  close); the verifier then checks that the approved window is still mapped,
-  on the active workspace, with no other window stacked above it over its
-  region, and with no visible layer-shell surface in a top or overlay layer
-  (notification, bar popup, lock screen, ...) drawn above the window there.
+  close); the verifier then checks that the session is unlocked, that the
+  approved window is still mapped, on the active workspace, with no other
+  window stacked above it over its region, and with no visible layer-shell
+  surface in a top or overlay layer (notification, bar popup, ...) drawn above
+  the window there. The session-lock state comes from a fresh monitor query
+  (Hyprland reports an active lock as `LOCK` in `solitaryBlockedBy`, the same
+  evidence `omarchy-hyprland-session-locked` uses; a locked or unreadable state
+  pauses and drops queued frames, and approval/resume needs fresh unlocked
+  evidence).
   If the window is still visible (a fullscreen toggle, a move or a resize) the
   capture restarts at that same window's new region and the phones resume with
   a fresh stream; if it is hidden, covered or on another workspace the capture
@@ -158,10 +163,13 @@ the paired connection — no adb, no scrcpy.
   block to `~/.config/hypr/autostart.lua` and `~/.config/environment.d/`,
   exports `MANGOHUD=1` to the running session (`systemctl --user
   set-environment`) and keeps the HUD invisible (`alpha=0`, no background, no
-  outline) while its logger records frames. Vulkan games (including every
-  Steam/Proton title) then need no launch option; OpenGL-only games can be
-  started with the `mangohud` wrapper (`mangohud %command%` in Steam). Without
-  MangoHud the FPS card shows `—`.
+  outline) while its logger records frames in
+  `~/.local/state/omarchy-remote/mangohud` (the state directory under `$HOME`,
+  which is visible inside Steam Linux Runtime / umu containers too). Vulkan
+  games (including every Steam/Proton title) then need no launch option;
+  OpenGL-only games can be started with the `mangohud` wrapper (`mangohud
+  %command%` in Steam, "Enable MangoHud" in Heroic — its `--dlsym` flag is
+  accepted by the per-user wrapper). Without MangoHud the FPS card shows `—`.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks
