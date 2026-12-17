@@ -57,8 +57,10 @@ the paired connection — no adb, no scrcpy.
   capture restarts at that same window's new region and the phones resume with
   a fresh stream; if it is hidden, covered or on another workspace the capture
   is stopped so nothing unrelated is encoded or sent, and it resumes when the
-  window is visible again. If Hyprland's layer list cannot be read the capture
-  is paused too. The phone shows "Live view paused" meanwhile. Application audio is only included while the approved window is
+  window is visible again. Layer evidence is fail-closed: a nonzero exit,
+  empty output, invalid JSON, a missing or malformed entry for the capture
+  monitor, or a malformed surface keeps the capture paused. The phone shows
+  "Live view paused" meanwhile. Application audio is only included while the approved window is
   the application's only visible window. **Several phones
   can watch at the same time**: the window is captured once and fanned out to
   each approved phone through its own queues, with SPS/PPS repeated before
