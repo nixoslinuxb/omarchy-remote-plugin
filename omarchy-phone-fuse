@@ -5,11 +5,13 @@ Started by `omarchy-remote phone-mount --device <phone>` (and by Folio's
 Phones section when a phone is opened). Serves directory listings and file
 reads from the phone's own TLS listener over the same pinned certificate the
 rest of the app uses, so Omarchy's file manager (Folio) and any other program
-can browse the phone like a mounted drive and copy files out of it.
+can browse the phone like a mounted drive, copy files out of it and copy files
+or folders from the computer into it.
 
-Read-only by construction: only getattr, readdir, open, read and release are
-implemented. The mount goes away when the phone is unpaired, the service
-stops or the window session ends.
+Writes (create, write, mkdir, truncate, rename, unlink, rmdir) are forwarded
+to the phone's own storage; deleting or renaming goes through the same path
+checks on the phone as creating. The mount goes away when the phone is
+unpaired, the service stops or the window session ends.
 """
 
 import argparse
@@ -96,21 +98,33 @@ READDIR = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctype
 STATFS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(StatFS))
 ACCESS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
 FILL = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(Stat), ctypes.c_int64, ctypes.c_int)
+MKNOD = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_uint64)
+MKDIR = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32)
+UNLINK = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
+RMDIR = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p)
+RENAME = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint)
+TRUNCATE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_int64, ctypes.POINTER(FuseFileInfo))
+WRITE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int64, ctypes.POINTER(FuseFileInfo))
+FLUSH = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.POINTER(FuseFileInfo))
+FSYNC = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.POINTER(FuseFileInfo))
+CREATE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32, ctypes.POINTER(FuseFileInfo))
+UTIMENS = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_char_p, ctypes.c_void_p, ctypes.POINTER(FuseFileInfo))
 
 
 class FuseOps(ctypes.Structure):
     _fields_ = [
-        ("getattr", GETATTR), ("readlink", READLINK), ("mknod", ctypes.c_void_p),
-        ("mkdir", ctypes.c_void_p), ("unlink", ctypes.c_void_p), ("rmdir", ctypes.c_void_p),
-        ("symlink", ctypes.c_void_p), ("rename", ctypes.c_void_p), ("link", ctypes.c_void_p),
-        ("chmod", ctypes.c_void_p), ("chown", ctypes.c_void_p), ("truncate", ctypes.c_void_p),
-        ("open", OPEN), ("read", READ), ("write", ctypes.c_void_p),
-        ("statfs", STATFS), ("flush", ctypes.c_void_p), ("release", RELEASE),
-        ("fsync", ctypes.c_void_p), ("setxattr", ctypes.c_void_p), ("getxattr", ctypes.c_void_p),
+        ("getattr", GETATTR), ("readlink", READLINK), ("mknod", MKNOD),
+        ("mkdir", MKDIR), ("unlink", UNLINK), ("rmdir", RMDIR),
+        ("symlink", ctypes.c_void_p), ("rename", RENAME), ("link", ctypes.c_void_p),
+        ("chmod", ctypes.c_void_p), ("chown", ctypes.c_void_p), ("truncate", TRUNCATE),
+        ("open", OPEN), ("read", READ), ("write", WRITE),
+        ("statfs", STATFS), ("flush", FLUSH), ("release", RELEASE),
+        ("fsync", FSYNC), ("setxattr", ctypes.c_void_p), ("getxattr", ctypes.c_void_p),
         ("listxattr", ctypes.c_void_p), ("removexattr", ctypes.c_void_p),
         ("opendir", ctypes.c_void_p), ("readdir", READDIR), ("releasedir", ctypes.c_void_p),
         ("fsyncdir", ctypes.c_void_p), ("init", ctypes.c_void_p), ("destroy", ctypes.c_void_p),
-        ("access", ACCESS),
+        ("access", ACCESS), ("create", CREATE), ("lock", ctypes.c_void_p),
+        ("utimens", UTIMENS),
     ]
 
 
@@ -162,6 +176,18 @@ class PhoneFuse:
             return -errno.ENOENT
         if code == "denied":
             return -errno.EACCES
+        if code == "exists":
+            return -errno.EEXIST
+        if code == "not empty":
+            return -errno.ENOTEMPTY
+        if code == "not found":
+            return -errno.ENOENT
+        if code == "is a directory":
+            return -errno.EISDIR
+        if code == "not a directory":
+            return -errno.ENOTDIR
+        if code == "bad path" or code == "bad range" or code == "bad size":
+            return -errno.EINVAL
         return -errno.EIO
 
     def entries(self, path, force=False):
@@ -208,6 +234,12 @@ class PhoneFuse:
             return None, 0, 0
         return ("dir" if entry["dir"] else "file"), entry["size"], entry["mtime"]
 
+    def invalidate(self, path):
+        path = self.norm(path)
+        self.cache.pop(path, None)
+        parent = path.rpartition("/")[0] or "/"
+        self.cache.pop(parent, None)
+
     def close_handle(self, fh):
         handle = self.handles.pop(fh, None)
         if handle is None:
@@ -229,9 +261,9 @@ class PhoneFuse:
         if kind is None:
             return -errno.ENOENT
         if kind == "dir":
-            set_stat(st_ptr, statmod.S_IFDIR | 0o555, 0, mtime)
+            set_stat(st_ptr, statmod.S_IFDIR | 0o755, 0, mtime)
         else:
-            set_stat(st_ptr, statmod.S_IFREG | 0o444, size, mtime)
+            set_stat(st_ptr, statmod.S_IFREG | 0o644, size, mtime)
         return 0
 
     def readlink(self, _path, _buf, _size):
@@ -245,9 +277,17 @@ class PhoneFuse:
             return self.errno_for(error)
         if kind != "file":
             return -errno.ENOENT if kind is None else -errno.EISDIR
+        flags = int(fi.contents.flags)
+        if flags & os.O_TRUNC:
+            try:
+                self.client.truncate(p.strip("/"), 0)
+                self.invalidate(p)
+            except PhoneError as error:
+                return self.errno_for(error)
         fh = self.next_fh
         self.next_fh += 1
-        self.handles[fh] = {"path": p, "conn": None, "resp": None, "pos": 0}
+        self.handles[fh] = {"path": p, "conn": None, "resp": None, "pos": 0,
+                            "flags": flags}
         fi.contents.fh = fh
         return 0
 
@@ -279,6 +319,124 @@ class PhoneFuse:
             log(f"read {path}: {error}")
             self.close_handle(fh)
             return -errno.EIO
+
+    def write(self, path, buf, size, off, fi):
+        if size == 0:
+            return 0
+        fh = int(fi.contents.fh)
+        handle = self.handles.get(fh)
+        if handle is None:
+            return -errno.EBADF
+        p = self.norm(path)
+        data = ctypes.string_at(buf, int(size))
+        try:
+            self.client.write_chunk(p.strip("/"), int(off), data)
+        except PhoneError as error:
+            log(f"write {path}: {error}")
+            return self.errno_for(error)
+        # A write may create or grow the file: forget cached listings/size.
+        self.invalidate(p)
+        # Any open read handle for this path must re-open on its next read.
+        for other in self.handles.values():
+            if other is not handle and other["path"] == p:
+                try:
+                    if other.get("conn") is not None:
+                        other["conn"].close()
+                except OSError:
+                    pass
+                other["conn"] = other["resp"] = None
+                other["pos"] = 0
+        return len(data)
+
+    def truncate(self, path, size, _fi):
+        p = self.norm(path)
+        try:
+            self.client.truncate(p.strip("/"), int(size))
+        except PhoneError as error:
+            return self.errno_for(error)
+        self.invalidate(p)
+        for handle in self.handles.values():
+            if handle["path"] == p:
+                try:
+                    if handle.get("conn") is not None:
+                        handle["conn"].close()
+                except OSError:
+                    pass
+                handle["conn"] = handle["resp"] = None
+                handle["pos"] = 0
+        return 0
+
+    def create(self, path, _mode, fi):
+        p = self.norm(path)
+        try:
+            self.client.create(p.strip("/"), directory=False)
+        except PhoneError as error:
+            return self.errno_for(error)
+        self.invalidate(p)
+        fh = self.next_fh
+        self.next_fh += 1
+        self.handles[fh] = {"path": p, "conn": None, "resp": None, "pos": 0,
+                            "flags": int(fi.contents.flags)}
+        fi.contents.fh = fh
+        return 0
+
+    def mknod(self, path, mode, _dev):
+        p = self.norm(path)
+        if statmod.S_ISDIR(mode):
+            return self.mkdir(p, 0o755)
+        try:
+            self.client.create(p.strip("/"), directory=False)
+        except PhoneError as error:
+            return self.errno_for(error)
+        self.invalidate(p)
+        return 0
+
+    def mkdir(self, path, _mode):
+        p = self.norm(path)
+        try:
+            self.client.mkdir(p.strip("/"))
+        except PhoneError as error:
+            return self.errno_for(error)
+        self.invalidate(p)
+        return 0
+
+    def unlink(self, path):
+        return self._remove(path, False)
+
+    def rmdir(self, path):
+        return self._remove(path, True)
+
+    def _remove(self, path, directory):
+        p = self.norm(path)
+        try:
+            self.client.delete(p.strip("/"), directory=directory)
+        except PhoneError as error:
+            return self.errno_for(error)
+        self.invalidate(p)
+        return 0
+
+    def rename(self, source, target, _flags):
+        src = self.norm(source)
+        dst = self.norm(target)
+        try:
+            self.client.rename(src.strip("/"), dst.strip("/"))
+        except PhoneError as error:
+            return self.errno_for(error)
+        self.invalidate(src)
+        self.invalidate(dst)
+        for handle in self.handles.values():
+            if handle["path"] == src:
+                handle["path"] = dst
+        return 0
+
+    def flush(self, _path, _fi):
+        return 0
+
+    def fsync(self, _path, _datasync, _fi):
+        return 0
+
+    def utimens(self, _path, _tv, _fi):
+        return 0
 
     def _reopen(self, handle, off):
         try:
@@ -324,16 +482,16 @@ class PhoneFuse:
         fill = FILL(filler)
         for name, is_dir in ((".", True), ("..", True)):
             st = Stat()
-            set_stat(ctypes.byref(st), statmod.S_IFDIR | 0o555)
+            set_stat(ctypes.byref(st), statmod.S_IFDIR | 0o755)
             if fill(buf, name.encode(), ctypes.byref(st), 0, 0):
                 return 0
         for name in sorted(entries, key=lambda n: (not entries[n]["dir"], n.lower())):
             entry = entries[name]
             st = Stat()
             if entry["dir"]:
-                set_stat(ctypes.byref(st), statmod.S_IFDIR | 0o555, 0, entry["mtime"])
+                set_stat(ctypes.byref(st), statmod.S_IFDIR | 0o755, 0, entry["mtime"])
             else:
-                set_stat(ctypes.byref(st), statmod.S_IFREG | 0o444, entry["size"], entry["mtime"])
+                set_stat(ctypes.byref(st), statmod.S_IFREG | 0o644, entry["size"], entry["mtime"])
             if fill(buf, name.encode("utf-8", "surrogateescape"), ctypes.byref(st), 0, 0):
                 break
         return 0
@@ -348,8 +506,6 @@ class PhoneFuse:
         return 0
 
     def access(self, path, mask):
-        if mask & os.W_OK:
-            return -errno.EROFS
         p = self.norm(path)
         try:
             kind, _size, _mtime = self.lookup(p)
@@ -438,15 +594,26 @@ def main():
     ops = FuseOps()
     ops.getattr = GETATTR(fs.getattr)
     ops.readlink = READLINK(fs.readlink)
+    ops.mknod = MKNOD(fs.mknod)
+    ops.mkdir = MKDIR(fs.mkdir)
+    ops.unlink = UNLINK(fs.unlink)
+    ops.rmdir = RMDIR(fs.rmdir)
+    ops.rename = RENAME(fs.rename)
+    ops.truncate = TRUNCATE(fs.truncate)
     ops.open = OPEN(fs.open)
     ops.read = READ(fs.read)
-    ops.release = RELEASE(fs.release)
-    ops.readdir = READDIR(fs.readdir)
+    ops.write = WRITE(fs.write)
     ops.statfs = STATFS(fs.statfs)
+    ops.flush = FLUSH(fs.flush)
+    ops.release = RELEASE(fs.release)
+    ops.fsync = FSYNC(fs.fsync)
+    ops.readdir = READDIR(fs.readdir)
     ops.access = ACCESS(fs.access)
+    ops.create = CREATE(fs.create)
+    ops.utimens = UTIMENS(fs.utimens)
 
     label = "".join(ch for ch in fs.label if ch.isprintable() and ch not in ",\"\\")
-    options = (f"ro,fsname={label},subtype=omarchy-phone,auto_unmount,"
+    options = (f"fsname={label},subtype=omarchy-phone,auto_unmount,"
                "attr_timeout=2,entry_timeout=2,negative_timeout=1")
     fuse_args = ["fuse", "-f", "-s", "-o", options, mountpoint]
     argv = (ctypes.c_char_p * len(fuse_args))(*[a.encode() for a in fuse_args])

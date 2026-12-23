@@ -81,6 +81,7 @@ class PhoneClient:
         self.device_id = device_id
         self.session = None
         self.lock = threading.Lock()
+        self.permission_checked = False
 
     def refresh_session(self):
         try:
@@ -183,6 +184,155 @@ class PhoneClient:
             connection.close()
             raise PhoneError("phone", f"The phone could not send this file ({response.status}).")
         return connection, response
+
+    def _action(self, path, params=None, body=None, length=None, timeout=30):
+        """One mutating request; returns the decoded JSON reply."""
+        query = urllib.parse.urlencode(params or {})
+        target = "/p2p/fs/" + path + (("?" + query) if query else "")
+        last_error = None
+        for attempt in range(2):
+            connection, token = self._connect(timeout=timeout)
+            try:
+                headers = {"X-P2P-Token": token, "Connection": "close"}
+                if body is not None:
+                    headers["Content-Length"] = str(length if length is not None else len(body))
+                connection.request("POST", target, body=body, headers=headers)
+                response = connection.getresponse()
+                raw = response.read()
+                status = response.status
+                connection.close()
+            except (OSError, http.client.HTTPException) as error:
+                last_error = error
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+                if attempt == 0:
+                    try:
+                        self.refresh_session()
+                    except PhoneError:
+                        pass
+                    continue
+                break
+            try:
+                data = json.loads(raw or b"{}")
+            except ValueError:
+                data = {}
+            if status == 403 and data.get("error") == "permission":
+                raise PhoneError("permission",
+                                 "Allow files access on the phone: open Omarchy Remote and "
+                                 "tap \"Share phone files\".")
+            if status == 403 and attempt == 0:
+                self.refresh_session()
+                continue
+            if status != 200:
+                code = data.get("error") or f"HTTP {status}"
+                if code == "denied":
+                    raise PhoneError("denied", "This folder is not accessible from a computer.")
+                if code == "exists":
+                    raise PhoneError("phone", "That item already exists on the phone.")
+                if code == "not empty":
+                    raise PhoneError("phone", "The folder on the phone is not empty.")
+                if code == "not found":
+                    raise PhoneError("notfound", "Not found on the phone.")
+                raise PhoneError("phone", f"The phone refused the change: {code}.")
+            return data
+        if last_error is not None and "permission" not in str(last_error):
+            try:
+                self.list("")
+            except PhoneError as error:
+                if error.code == "permission":
+                    raise
+            except OSError:
+                pass
+        raise PhoneError("unreachable", "Could not reach the phone. Keep Omarchy Remote open on it.") from last_error
+
+    def put_file(self, path, local_path):
+        """Copy one local file to the phone at relative `path` (atomic)."""
+        local = str(local_path)
+        length = os.path.getsize(local)
+        if not self.permission_checked:
+            # Surface a missing all-files grant before streaming the body.
+            self.list("")
+            self.permission_checked = True
+        last_error = None
+        for attempt in range(2):
+            connection, token = self._connect(timeout=60)
+            try:
+                with open(local, "rb") as handle:
+                    connection.request(
+                        "POST", "/p2p/fs/put?" + urllib.parse.urlencode({"path": path}),
+                        body=handle, headers={
+                            "X-P2P-Token": token, "Content-Length": str(length),
+                            "Connection": "close"})
+                    response = connection.getresponse()
+                    raw = response.read()
+                    status = response.status
+                connection.close()
+            except (OSError, http.client.HTTPException) as error:
+                last_error = error
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+                if attempt == 0:
+                    try:
+                        self.refresh_session()
+                    except PhoneError:
+                        pass
+                    continue
+                break
+            try:
+                data = json.loads(raw or b"{}")
+            except ValueError:
+                data = {}
+            if status == 403 and data.get("error") == "permission":
+                raise PhoneError("permission",
+                                 "Allow files access on the phone: open Omarchy Remote and "
+                                 "tap \"Share phone files\".")
+            if status == 403 and attempt == 0:
+                self.refresh_session()
+                continue
+            if status != 200:
+                code = data.get("error") or f"HTTP {status}"
+                if code == "denied":
+                    raise PhoneError("denied", "This folder is not accessible from a computer.")
+                raise PhoneError("phone", f"The phone refused {os.path.basename(local)}: {code}.")
+            return int(data.get("size") or length)
+        self.permission_checked = False
+        try:
+            self.list("")
+            self.permission_checked = True
+        except PhoneError as error:
+            if error.code == "permission":
+                raise
+        except OSError:
+            pass
+        raise PhoneError("unreachable", "The phone stopped accepting the file.") from last_error
+
+    def write_chunk(self, path, offset, data, truncate=False, timeout=30):
+        """Writes a chunk at an offset (used by the FUSE mount)."""
+        params = {"path": path, "offset": str(int(offset)),
+                  "truncate": "1" if truncate else "0"}
+        return self._action("write", params, body=data, length=len(data), timeout=timeout)
+
+    def truncate(self, path, size):
+        return self._action("truncate", {"path": path, "size": str(int(size))})
+
+    def mkdir(self, path):
+        return self._action("mkdir", {"path": path})
+
+    def create(self, path, directory=False):
+        if directory:
+            return self._action("mkdir", {"path": path})
+        # An empty write with truncate creates the file on the phone.
+        return self.write_chunk(path, 0, b"", truncate=True)
+
+    def rename(self, source, target):
+        return self._action("rename", {"from": source, "to": target})
+
+    def delete(self, path, directory=False):
+        return self._action("delete", {"path": path, "dir": "1" if directory else "0"})
 
     def fetch(self, path, target):
         """Download one file to `target` (atomically via a .part file)."""

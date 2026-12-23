@@ -155,11 +155,17 @@ the paired connection — no adb, no scrcpy.
   (`omarchy-phone-fuse`, started by `omarchy-remote phone-mount --device
   <phone>`, or the plugin's `open` command), so its folders can be browsed,
   previewed and copied to the computer like any mounted drive — a file or a
-  whole folder tree with `cp -r`, drag-and-drop or Folio's own copy. The mount
-  talks to the phone's TLS listener over the pinned certificate and unmounts
-  when the phone is unpaired, the service stops, or the session ends. Folders
-  Android reserves (`Android/data`, …) show as permission denied. Needs
-  `fuse3` (already present on Omarchy).
+  whole folder tree with `cp -r`, drag-and-drop or Folio's own copy. Copying a
+  file or folder **from the computer into the phone folder you are viewing**
+  works too: paste/drop it in Folio or `cp` it onto the mount and it lands in
+  that folder on the phone (the phone writes to a hidden temporary file and
+  moves it into place, so an interrupted copy never leaves a half file).
+  Deleting, renaming and creating folders on the mount act on the phone's
+  storage. The mount talks to the phone's TLS listener over the pinned
+  certificate and unmounts when the phone is unpaired, the service stops, or
+  the session ends. Folders Android reserves (`Android/data`, …) show as
+  permission denied and cannot be written. Needs `fuse3` (already present on
+  Omarchy).
 - **Phone files**: each online phone's row in the bar has a **files** button
   (and `omarchy-remote files --device <phone>` does the same from a terminal).
   It opens a window that browses the phone's shared storage — folders and files
@@ -173,9 +179,13 @@ the paired connection — no adb, no scrcpy.
   browse traffic goes straight to the phone's own TLS listener, pinned to the
   certificate this computer issued; the desktop app gets a short-lived browse
   token that only the local client can request and that is revoked when the
-  phone is unpaired. On the phone, sharing files needs Android's **all files
-  access** grant, turned on from the app's **Share phone files** card; until
-  then the phone refuses with a permission error and shows a notification.
+  phone is unpaired. The window's header has two more buttons: **copy files
+  here** and **copy a folder here**, which copy from this computer into the
+  phone folder currently shown. On the phone, sharing files needs Android's
+  **all files access** grant, turned on from the app's **Share phone files**
+  card; until then the phone refuses with a permission error and shows a
+  notification. Only the paired computer can use the file endpoints (phone to
+  phone sharing keeps to its clipboard and Downloads delivery routes).
 - **Battery and finding the phone**: the bar shows each online phone's battery
   (with a charging mark) and has a **ring** button per phone; `omarchy-remote
   ring --device <phone>` does the same from a terminal. The phone rings and

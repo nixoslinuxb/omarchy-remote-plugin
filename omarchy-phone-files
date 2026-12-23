@@ -180,6 +180,8 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
         self.selected = set()
         self.busy = False
         self.current_folder = None
+        # A notice to show once the listing reload that follows an upload lands.
+        self.after_reload = None
         self.dest_root = Path.home() / "Downloads" / "Phone Files"
         self.set_default_size(920, 640)
 
@@ -201,7 +203,15 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
         self.refresh_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
         self.refresh_button.set_tooltip_text("Refresh")
         self.refresh_button.connect("clicked", lambda *_: self.reload())
+        self.upload_button = Gtk.Button.new_from_icon_name("document-send-symbolic")
+        self.upload_button.set_tooltip_text("Copy files from this computer here")
+        self.upload_button.connect("clicked", self.on_upload_files)
+        self.upload_folder_button = Gtk.Button.new_from_icon_name("folder-symbolic")
+        self.upload_folder_button.set_tooltip_text("Copy a folder from this computer here")
+        self.upload_folder_button.connect("clicked", self.on_upload_folder)
         header.pack_start(self.up_button)
+        header.pack_end(self.upload_folder_button)
+        header.pack_end(self.upload_button)
         header.pack_end(self.refresh_button)
         self.set_titlebar(header)
 
@@ -324,6 +334,8 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
         path = self.path
         self.set_status("Loading…")
         self.refresh_button.set_sensitive(False)
+        self.upload_button.set_sensitive(False)
+        self.upload_folder_button.set_sensitive(False)
 
         def work():
             data = self.client.list(path)
@@ -338,6 +350,8 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
                 self.set_title(f"{TITLE} — {name}")
                 self.update_dest_label()
             self.refresh_button.set_sensitive(True)
+            self.upload_button.set_sensitive(True)
+            self.upload_folder_button.set_sensitive(True)
             self.path = data.get("path", path)
             self.entries = data.get("entries") or []
             self.selected = set()
@@ -345,10 +359,16 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
             self.render_path()
             self.set_status(f"{len(self.entries)} item" + ("" if len(self.entries) == 1 else "s")
                             + (" · list shortened" if data.get("truncated") else ""))
+            if self.after_reload is not None:
+                message, is_error = self.after_reload
+                self.after_reload = None
+                self.set_banner(message, error=is_error)
             return False
 
         def fail(error):
             self.refresh_button.set_sensitive(True)
+            self.upload_button.set_sensitive(True)
+            self.upload_folder_button.set_sensitive(True)
             self.set_status("")
             self.set_banner(str(error), error=True)
             self.entries = []
@@ -506,6 +526,8 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
         self.set_banner("")
         self.save_button.set_sensitive(False)
         self.refresh_button.set_sensitive(False)
+        self.upload_button.set_sensitive(False)
+        self.upload_folder_button.set_sensitive(False)
         self.change_button.set_sensitive(False)
         self.up_button.set_sensitive(False)
         self.progress.set_visible(True)
@@ -552,6 +574,8 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
             self.progress.set_visible(False)
             self.progress.set_fraction(0.0)
             self.refresh_button.set_sensitive(True)
+            self.upload_button.set_sensitive(True)
+            self.upload_folder_button.set_sensitive(True)
             self.change_button.set_sensitive(True)
             self.up_button.set_sensitive(bool(self.path))
             self.update_save_button()
@@ -570,6 +594,171 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
             self.busy = False
             self.progress.set_visible(False)
             self.refresh_button.set_sensitive(True)
+            self.upload_button.set_sensitive(True)
+            self.upload_folder_button.set_sensitive(True)
+            self.change_button.set_sensitive(True)
+            self.up_button.set_sensitive(bool(self.path))
+            self.update_save_button()
+            self.set_status("")
+            self.set_banner(str(error), error=True)
+            return False
+
+        self.run_async(work, done, fail)
+
+    # -- uploads (computer -> phone folder being viewed) ---------------------
+
+    def on_upload_files(self, _button):
+        if self.busy:
+            return
+        try:
+            dialog = Gtk.FileDialog()
+            dialog.set_title("Copy files to the phone")
+        except Exception:  # noqa: BLE001 - older GTK without Gtk.FileDialog
+            self.set_banner("File picker is not available on this GTK version.", error=True)
+            return
+
+        def finished(source, result):
+            try:
+                files = source.open_multiple_finish(result)
+            except Exception:  # noqa: BLE001 - user cancelled
+                return
+            paths = []
+            for index in range(files.get_n_items()):
+                item = files.get_item(index)
+                path = item.get_path() if item is not None else None
+                if path:
+                    paths.append(path)
+            if paths:
+                self.upload_paths(paths, [])
+
+        dialog.open_multiple(self, None, finished)
+
+    def on_upload_folder(self, _button):
+        if self.busy:
+            return
+        try:
+            dialog = Gtk.FileDialog()
+            dialog.set_title("Copy a folder to the phone")
+        except Exception:  # noqa: BLE001 - older GTK without Gtk.FileDialog
+            self.set_banner("Folder picker is not available on this GTK version.", error=True)
+            return
+
+        def finished(source, result):
+            try:
+                folder = source.select_folder_finish(result)
+                path = folder.get_path() if folder else None
+            except Exception:  # noqa: BLE001 - user cancelled
+                return
+            if path:
+                self.upload_paths([], [path])
+
+        dialog.select_folder(self, None, finished)
+
+    def upload_paths(self, files, folders):
+        if self.busy or (not files and not folders):
+            return
+        self.busy = True
+        self.set_banner("")
+        self.save_button.set_sensitive(False)
+        self.refresh_button.set_sensitive(False)
+        self.upload_button.set_sensitive(False)
+        self.upload_folder_button.set_sensitive(False)
+        self.change_button.set_sensitive(False)
+        self.up_button.set_sensitive(False)
+        self.progress.set_visible(True)
+        self.progress.set_fraction(0.0)
+        base = self.path
+        progress = {"bytes": 0, "total": 0, "files": 0}
+
+        def report(label, fraction=None):
+            def apply():
+                self.set_status(label)
+                if fraction is not None:
+                    self.progress.set_fraction(max(0.0, min(1.0, fraction)))
+                return False
+            GLib.idle_add(apply)
+
+        def work():
+            copied = 0
+            failures = []
+            jobs = []          # (local_path, relative_remote_path)
+            empty_dirs = []    # relative remote dirs to create
+            for local in files:
+                if not os.path.isfile(local):
+                    continue
+                name = os.path.basename(local)
+                rel = "/".join(part for part in (base, name) if part)
+                jobs.append((local, rel))
+                progress["total"] += os.path.getsize(local)
+            for folder in folders:
+                if not os.path.isdir(folder):
+                    continue
+                top = os.path.basename(os.path.normpath(folder))
+                for root, dirs, names in os.walk(folder):
+                    dirs.sort()
+                    names.sort()
+                    rel_dir = os.path.relpath(root, folder)
+                    remote_dir = top if rel_dir in (".", "") else top + "/" + rel_dir.replace(os.sep, "/")
+                    remote_dir = "/".join(part for part in (base, remote_dir) if part)
+                    empty_dirs.append(remote_dir)
+                    for name in names:
+                        local = os.path.join(root, name)
+                        if not os.path.isfile(local):
+                            continue
+                        jobs.append((local, remote_dir + "/" + name))
+                        progress["total"] += os.path.getsize(local)
+            for remote_dir in empty_dirs:
+                try:
+                    self.client.mkdir(remote_dir)
+                except PhoneError as error:
+                    if "already exists" in str(error).lower():
+                        continue
+                    failures.append(f"{remote_dir}: {error}")
+            for local, rel in jobs:
+                name = os.path.basename(local)
+                report(f"Copying {name}…", None)
+                try:
+                    self.client.put_file(rel, local)
+                    copied += 1
+                    progress["bytes"] += os.path.getsize(local)
+                except PhoneError as error:
+                    failures.append(f"{name}: {error}")
+                progress["files"] += 1
+                report(f"Copied {progress['files']} file"
+                       + ("" if progress['files'] == 1 else "s") + "…",
+                       progress["bytes"] / progress["total"] if progress["total"] else 0.0)
+            return copied, failures, base
+
+        def done(result):
+            copied, failures, destination = result
+            self.busy = False
+            self.progress.set_visible(False)
+            self.progress.set_fraction(0.0)
+            self.refresh_button.set_sensitive(True)
+            self.upload_button.set_sensitive(True)
+            self.upload_folder_button.set_sensitive(True)
+            self.change_button.set_sensitive(True)
+            self.up_button.set_sensitive(bool(self.path))
+            self.update_save_button()
+            if failures:
+                text = (f"Copied with problems: {failures[0]}"
+                        + (f" (+{len(failures) - 1} more)" if len(failures) > 1 else ""))
+                self.after_reload = (text, True)
+            else:
+                where = "/" + destination if destination else "the phone's storage"
+                text = (f"Copied {copied} file" + ("" if copied == 1 else "s")
+                        + f" to {where}")
+                self.after_reload = (text, False)
+                notify("Phone Files", text)
+            self.reload()
+            return False
+
+        def fail(error):
+            self.busy = False
+            self.progress.set_visible(False)
+            self.refresh_button.set_sensitive(True)
+            self.upload_button.set_sensitive(True)
+            self.upload_folder_button.set_sensitive(True)
             self.change_button.set_sensitive(True)
             self.up_button.set_sensitive(bool(self.path))
             self.update_save_button()
