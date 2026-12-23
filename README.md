@@ -242,7 +242,11 @@ the paired connection — no adb, no scrcpy.
   and only reveals the file once it is complete. In the **Phone Files** window
   the Pause / Resume button pauses the current copy (downloads resume with
   `Range`, uploads pause between files and retry a failed file), and the phone
-  serves `Range` on `/p2p/fs/get` for that.
+  serves `Range` on `/p2p/fs/get` for that. Downloads are bounded: the bytes
+  written to a `.part` file may never exceed the size the phone's listing
+  promised (cumulatively across resumes) or the free space on this computer
+  minus a 512 MiB reserve; a phone that sends more than it listed, or a
+  transfer that would fill the disk, is aborted and the partial file removed.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks

@@ -10,9 +10,22 @@ import hashlib
 import http.client
 import json
 import os
+import shutil
 import ssl
 import threading
 import urllib.parse
+
+# A download from a paired phone may never eat the last bytes of this
+# computer's disk: the part file is bounded by what the listing promised and
+# by the free space left with this much reserve.
+RESERVE_BYTES = 512 * 1024 * 1024
+
+
+def free_bytes(path):
+    try:
+        return shutil.disk_usage(str(path)).free
+    except OSError:
+        return 0
 
 RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-remote")
 STATE_FILE = os.path.join(RUNTIME, "state.json")
@@ -351,11 +364,13 @@ class PhoneClient:
     def delete(self, path, directory=False):
         return self._action("delete", {"path": path, "dir": "1" if directory else "0"})
 
-    def fetch(self, path, target, offset=0):
+    def fetch(self, path, target, offset=0, limit=None):
         """Download one file to `target` (atomically via a .part file).
 
         With `offset` > 0 an existing `.part` file is resumed from that many
-        bytes when the phone honours Range; otherwise it starts over.
+        bytes when the phone honours Range; otherwise it starts over. The
+        number of bytes written is bounded by `limit` (the size the listing
+        promised, when known) and by the free space on this computer.
         """
         connection, response, start = self.open_download(path, offset=offset)
         content_length = response.getheader("Content-Length")
@@ -369,6 +384,12 @@ class PhoneClient:
             else:
                 mode = "wb"
                 start = 0
+            if limit is not None and start > limit:
+                mode = "wb"
+                start = 0
+            disk_cap = start + max(0, free_bytes(target.parent) - RESERVE_BYTES)
+            size_cap = limit if limit is not None else (
+                start + expected if expected is not None else None)
             with open(part, mode) as handle:
                 handle.seek(start)
                 handle.truncate(start)
@@ -377,11 +398,17 @@ class PhoneClient:
                     chunk = response.read(65536)
                     if not chunk:
                         break
-                    handle.write(chunk)
                     written += len(chunk)
+                    if size_cap is not None and written > size_cap:
+                        raise PhoneError("phone", "The phone sent more data than expected.")
+                    if written > disk_cap:
+                        raise PhoneError("disk", "Not enough free space on this computer for this file.")
+                    handle.write(chunk)
                 handle.truncate(written)
             if expected is not None and ((written - start) if start else written) != expected:
                 raise PhoneError("phone", "The download was cut short.")
+            if limit is not None and written != limit:
+                raise PhoneError("phone", "The download size does not match the file listing.")
             os.replace(part, target)
             return written
         except (OSError, http.client.HTTPException) as error:
