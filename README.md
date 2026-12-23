@@ -210,6 +210,39 @@ the paired connection — no adb, no scrcpy.
   OpenGL-only games can be started with the `mangohud` wrapper (`mangohud
   %command%` in Steam, "Enable MangoHud" in Heroic — its `--dlsym` flag is
   accepted by the per-user wrapper). Without MangoHud the FPS card shows `—`.
+- **Lock and presentation**: the phone's **present** button (the screen icon in
+  the action row) opens a page with **Lock computer** (locks this session the
+  way Omarchy does: `omarchy-system-lock`, falling back to `loginctl
+  lock-session` / `hyprlock`), **presentation mode**, **previous / next slide**
+  (Right / Left keys sent to the focused window with `wtype`), **black screen**
+  and a **laser pointer**. In presentation mode the shell draws a black
+  overlay or a red dot that follows the mouse on the computer
+  (`PresentOverlay.qml`, overlay layer, input-transparent); the phone only
+  toggles it via `POST /api/present`.
+- **Desktop notifications and calls on the phone**: notifications shown on this
+  computer (the shell's notification history: `live.json` while visible and
+  `history.json` afterwards, respecting Do Not Disturb and the bell mute) are
+  forwarded to paired phones and listed under **COMPUTER** on the remote page,
+  where each card can be dismissed. The service's own notifications are never
+  echoed back. An incoming call on the phone is forwarded as a call card with
+  the phone's own **Answer / Decline** buttons (taken from the call
+  notification's actions), so a call can be answered or rejected from the
+  computer's bar; other phone notifications keep the message-only filter.
+- **Instant game clips and FPS history**: while a fullscreen game runs and
+  `gpu-screen-recorder` is installed, the service keeps a 30-second replay
+  buffer (RAM) and the second screen shows a **clip** button that saves it to
+  `~/Videos/Game Clips/` (`POST /api/game/clip`). The FPS card also draws a
+  rolling ~90-second FPS graph from the samples returned by `GET /api/game`
+  (`history`). The clip starts with the game and stops when it ends.
+- **Resumable transfers**: a file queued for a phone downloads into a hidden
+  pending entry in `Downloads/OmarchyRemote/` and resumes from the byte it
+  reached (`Range: bytes=<offset>-` on `/api/outbox`) after a dropped
+  connection, retrying with a growing delay while the file is still queued;
+  the phone shows a "paused — retrying" notification with the percentage saved
+  and only reveals the file once it is complete. In the **Phone Files** window
+  the Pause / Resume button pauses the current copy (downloads resume with
+  `Range`, uploads pause between files and retry a failed file), and the phone
+  serves `Range` on `/p2p/fs/get` for that.
 - **Choosing a phone**: with one phone, *Send to phone*, the paste icon and the
   mirror icon act immediately. With several, Nautilus shows a device submenu,
   the paste icon opens a short list under the panel, and the mirror icon asks

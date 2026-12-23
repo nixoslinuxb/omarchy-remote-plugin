@@ -266,6 +266,31 @@ PanelWindow {
                 // Only draw the actions this notification really supports.
                 // A calendar reminder has neither, so it shows no buttons.
                 visible: card.modelData.canReply === true || card.modelData.canRead === true
+                         || (card.modelData.call === true
+                             && Array.isArray(card.modelData.actions)
+                             && card.modelData.actions.length > 0)
+
+                // Incoming call: the notification's own Answer / Decline
+                // actions, forwarded from the phone. Each button names the
+                // action it runs in its tooltip.
+                Repeater {
+                  model: (card.modelData.call === true && Array.isArray(card.modelData.actions))
+                         ? card.modelData.actions : []
+
+                  Button {
+                    required property var modelData
+                    readonly property string actionLabel: String(modelData || "")
+                    iconText: /answer|accept|cevap|yanıt|aç/i.test(actionLabel)
+                              ? "\uF012C"   // check
+                              : "\uF0156"   // close
+                    foreground: root.foreground
+                    horizontalPadding: Style.spacing.controlPaddingX
+                    verticalPadding: Style.spacing.controlPaddingY
+                    tooltipText: actionLabel
+                    onClicked: root.sendAction("invoke", String(card.modelData.key),
+                                               actionLabel, String(card.modelData.device || ""))
+                  }
+                }
 
                 Button {
                   iconText: "\uF0A9"   // reply arrow

@@ -446,14 +446,13 @@ class PhoneFuse:
             pass
         handle["conn"] = handle["resp"] = None
         relative = handle["path"].strip("/")
-        connection, response = self.client.open_download(relative)
+        connection, response, start = self.client.open_download(relative, offset=int(off))
         handle["conn"] = connection
         handle["resp"] = response
-        handle["pos"] = 0
-        # The phone streams from the start of the file; skip to the wanted
-        # offset (video players and copied files usually read sequentially, so
-        # this only runs after a real seek).
-        remaining = int(off)
+        handle["pos"] = start
+        # The phone sends from the wanted offset when it honours Range; if it
+        # sent the whole file, skip to the offset (after a real seek).
+        remaining = int(off) - start
         while remaining > 0:
             chunk = response.read(min(remaining, 262144))
             if not chunk:

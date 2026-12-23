@@ -924,6 +924,12 @@ BarWidget {
     bar: root.bar
   }
 
+  // Presentation mode: black screen and/or laser dot following the pointer.
+  PresentOverlay {
+    id: present
+    bar: root.bar
+  }
+
   // A glass capsule holding one icon. No label: the icon is the whole control.
   component GlassIconButton: Item {
     id: glass

@@ -109,14 +109,16 @@ class PhoneClient:
         return PinnedConnection(host, int(session["port"]), session["fingerprint"],
                                 timeout=timeout), session["token"]
 
-    def _get(self, path, timeout=20):
+    def _get(self, path, timeout=20, offset=0):
         """GET with one session refresh if the phone refused the token."""
         last_error = None
         for attempt in range(2):
             connection, token = self._connect(timeout=timeout)
+            headers = {"X-P2P-Token": token, "Connection": "close"}
+            if offset:
+                headers["Range"] = f"bytes={int(offset)}-"
             try:
-                connection.request("GET", path, headers={
-                    "X-P2P-Token": token, "Connection": "close"})
+                connection.request("GET", path, headers=headers)
                 response = connection.getresponse()
                 if response.status == 403 and attempt == 0:
                     response.read()
@@ -164,10 +166,15 @@ class PhoneClient:
             raise PhoneError("phone", code or f"Could not list the folder ({response.status}).")
         return data
 
-    def open_download(self, path, timeout=30):
-        """Start a download and return (connection, response) for streaming."""
+    def open_download(self, path, offset=0, timeout=30):
+        """Start a download at `offset`, returning (connection, response, start).
+
+        `start` is where the body begins: `offset` when the phone honoured the
+        Range request, 0 when it sent the whole file again.
+        """
         query = urllib.parse.urlencode({"path": path})
-        connection, response = self._get(f"/p2p/fs/get?{query}", timeout=timeout)
+        connection, response = self._get(f"/p2p/fs/get?{query}", timeout=timeout,
+                                         offset=offset)
         if response.status == 403:
             raw = response.read()
             try:
@@ -180,10 +187,20 @@ class PhoneClient:
                                  "Allow files access on the phone: open Omarchy Remote and "
                                  "tap \"Share phone files\".")
             raise PhoneError("phone", "The phone refused the download.")
+        if response.status == 206:
+            content_range = response.getheader("Content-Range") or ""
+            start = 0
+            if content_range.startswith("bytes "):
+                first = content_range[6:].split("-")[0].strip()
+                if first.isdigit():
+                    start = int(first)
+            return connection, response, start
         if response.status != 200:
             connection.close()
+            if response.status == 416:
+                raise PhoneError("phone", "The file is no longer that long on the phone.")
             raise PhoneError("phone", f"The phone could not send this file ({response.status}).")
-        return connection, response
+        return connection, response, 0
 
     def _action(self, path, params=None, body=None, length=None, timeout=30):
         """One mutating request; returns the decoded JSON reply."""
@@ -334,33 +351,42 @@ class PhoneClient:
     def delete(self, path, directory=False):
         return self._action("delete", {"path": path, "dir": "1" if directory else "0"})
 
-    def fetch(self, path, target):
-        """Download one file to `target` (atomically via a .part file)."""
-        connection, response = self.open_download(path)
-        expected = response.getheader("Content-Length")
+    def fetch(self, path, target, offset=0):
+        """Download one file to `target` (atomically via a .part file).
+
+        With `offset` > 0 an existing `.part` file is resumed from that many
+        bytes when the phone honours Range; otherwise it starts over.
+        """
+        connection, response, start = self.open_download(path, offset=offset)
+        content_length = response.getheader("Content-Length")
+        expected = int(content_length) if content_length and content_length.isdigit() else None
         target.parent.mkdir(parents=True, exist_ok=True)
         part = target.with_name(target.name + ".part")
         written = 0
         try:
-            with open(part, "wb") as handle:
+            if start > 0 and part.exists() and part.stat().st_size >= start:
+                mode = "r+b"
+            else:
+                mode = "wb"
+                start = 0
+            with open(part, mode) as handle:
+                handle.seek(start)
+                handle.truncate(start)
+                written = start
                 while True:
                     chunk = response.read(65536)
                     if not chunk:
                         break
                     handle.write(chunk)
                     written += len(chunk)
-            if expected is not None and str(written) != str(expected):
+                handle.truncate(written)
+            if expected is not None and ((written - start) if start else written) != expected:
                 raise PhoneError("phone", "The download was cut short.")
             os.replace(part, target)
             return written
         except (OSError, http.client.HTTPException) as error:
             raise PhoneError("unreachable", "The phone stopped sending this file.") from error
         finally:
-            try:
-                if part.exists():
-                    part.unlink()
-            except OSError:
-                pass
             try:
                 connection.close()
             except OSError:

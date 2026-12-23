@@ -29,6 +29,7 @@ import queue
 import re
 import secrets
 import shutil
+import signal
 import socket
 import ssl
 import subprocess
@@ -3702,9 +3703,385 @@ class GameWatcher:
 GAME_WATCHER = GameWatcher()
 
 
+# --------------------------------------------------------------------------
+# presentation mode (lock the computer, advance slides, black screen, laser)
+# --------------------------------------------------------------------------
+
+PRESENT_LOCK = threading.Lock()
+PRESENT = {"active": False, "black": False, "laser": False}
+PRESENT_POINTER_FILE = os.path.join(RUNTIME, "present-pointer.json")
+
+
+def present_state():
+    with PRESENT_LOCK:
+        return dict(PRESENT)
+
+
+def present_update(**changes):
+    with PRESENT_LOCK:
+        PRESENT.update(changes)
+        return dict(PRESENT)
+
+
+def lock_session():
+    """Lock this computer's session the way Omarchy does."""
+    for candidate in ("omarchy-system-lock",):
+        binary = shutil.which(candidate)
+        if binary:
+            try:
+                result = subprocess.run([binary], capture_output=True, timeout=12)
+                if result.returncode == 0:
+                    return True
+            except (OSError, subprocess.SubprocessError):
+                pass
+    if shutil.which("loginctl"):
+        try:
+            result = subprocess.run(["loginctl", "lock-session"],
+                                    capture_output=True, timeout=8)
+            if result.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    for locker in ("hyprlock", "swaylock"):
+        binary = shutil.which(locker)
+        if binary:
+            try:
+                subprocess.Popen([binary], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+                return True
+            except OSError:
+                pass
+    return False
+
+
+def present_key(keysym):
+    """Send one key press to the focused window (slides next/previous)."""
+    wtype = shutil.which("wtype")
+    if wtype:
+        try:
+            result = subprocess.run([wtype, "-k", keysym],
+                                    capture_output=True, timeout=5)
+            if result.returncode == 0:
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    hyprctl = shutil.which("hyprctl")
+    if hyprctl:
+        expression = 'hl.dsp.send_shortcut({ mods = 0, key = "' + keysym + '" })'
+        try:
+            result = subprocess.run([hyprctl, "eval",
+                                     "hl.dispatch(" + expression + ")"],
+                                    capture_output=True, text=True, timeout=5)
+            if "ok" in (result.stdout or "").lower():
+                return True
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return False
+
+
+def present_pointer_loop():
+    """While the laser pointer is on, publish the cursor position for the
+    desktop overlay (the overlay itself only reads the file).
+
+    The position is given in the monitor's own coordinates plus the monitor
+    name, so each screen's overlay can place the dot without knowing the
+    global layout.
+    """
+    hyprctl = shutil.which("hyprctl")
+    monitors = []
+    monitors_at = 0.0
+    while True:
+        if not present_state().get("laser") or not hyprctl:
+            time.sleep(0.15)
+            continue
+        try:
+            now = time.time()
+            if now - monitors_at > 2.0:
+                out = subprocess.run([hyprctl, "monitors", "-j"],
+                                     capture_output=True, text=True, timeout=1).stdout
+                data = json.loads(out or "[]")
+                monitors = [(int(m.get("x", 0)), int(m.get("y", 0)),
+                             int(m.get("width", 0)), int(m.get("height", 0)),
+                             str(m.get("name") or "")) for m in data
+                            if isinstance(m, dict)]
+                monitors_at = now
+            out = subprocess.run([hyprctl, "cursorpos"], capture_output=True,
+                                 text=True, timeout=1).stdout.strip()
+            parts = out.replace(" ", "").split(",")
+            if len(parts) == 2:
+                gx, gy = int(float(parts[0])), int(float(parts[1]))
+                payload = {"x": gx, "y": gy, "monitor": ""}
+                for mx, my, mw, mh, name in monitors:
+                    if mx <= gx < mx + mw and my <= gy < my + mh:
+                        payload = {"x": gx - mx, "y": gy - my, "monitor": name}
+                        break
+                tmp = PRESENT_POINTER_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, PRESENT_POINTER_FILE)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        time.sleep(0.05)
+
+
+# --------------------------------------------------------------------------
+# desktop notifications (the Omarchy shell keeps its history on disk)
+# --------------------------------------------------------------------------
+
+DESKTOP_HISTORY_FILE = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "omarchy", "notifications", "history.json")
+DESKTOP_LIVE_FILE = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "omarchy", "notifications", "live.json")
+DESKTOP_QUIET_FILE = os.path.join(
+    os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")),
+    "omarchy", "notifications", "quiet.json")
+DESKTOP_NOTIFY_LOCK = threading.Lock()
+DESKTOP_NOTIFY = []
+DESKTOP_NOTIFY_SEEN = None
+DESKTOP_NOTIFY_STARTED = 0.0
+DESKTOP_NOTIFY_TTL = 900        # a card stays on the phone for 15 minutes
+DESKTOP_NOTIFY_OWN = ("phone remote", "omarchy remote", "omarchy-remote")
+
+
+def desktop_notifications():
+    now = time.time()
+    with DESKTOP_NOTIFY_LOCK:
+        DESKTOP_NOTIFY[:] = [item for item in DESKTOP_NOTIFY
+                             if now - item.get("time", 0) <= DESKTOP_NOTIFY_TTL]
+        return [dict(item) for item in DESKTOP_NOTIFY[-12:]]
+
+
+def dismiss_desktop_notification(item_id):
+    with DESKTOP_NOTIFY_LOCK:
+        before = len(DESKTOP_NOTIFY)
+        DESKTOP_NOTIFY[:] = [item for item in DESKTOP_NOTIFY if item.get("id") != item_id]
+        return len(DESKTOP_NOTIFY) != before
+
+
+def desktop_notify_loop():
+    """Tail the shell's notification history and keep recent cards for phones."""
+    global DESKTOP_NOTIFY_SEEN, DESKTOP_NOTIFY_STARTED
+    DESKTOP_NOTIFY_SEEN = set()
+    DESKTOP_NOTIFY_STARTED = time.time()
+    while True:
+        time.sleep(1.5)
+        if notifications_muted():
+            continue
+        try:
+            if os.path.isfile(DESKTOP_QUIET_FILE):
+                with open(DESKTOP_QUIET_FILE, encoding="utf-8") as handle:
+                    if json.load(handle).get("dnd"):
+                        continue
+        except (OSError, ValueError):
+            pass
+        # live.json holds the cards still on screen (newest first); history.json
+        # holds what has closed. Read live first so a new notification reaches
+        # the phone at once instead of when it expires.
+        combined = []
+        for path in (DESKTOP_LIVE_FILE, DESKTOP_HISTORY_FILE):
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    data = json.load(handle)
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, list):
+                combined.extend(data)
+        with DESKTOP_NOTIFY_LOCK:
+            for entry in combined:
+                if not isinstance(entry, dict):
+                    continue
+                key = str(entry.get("key") or "")
+                if not key or key in DESKTOP_NOTIFY_SEEN:
+                    continue
+                DESKTOP_NOTIFY_SEEN.add(key)
+                ts = float(entry.get("ts") or 0)
+                # Only what is new since the watcher started (and not too old,
+                # in case the history file was just created).
+                if ts < DESKTOP_NOTIFY_STARTED - 5 or time.time() - ts > 30:
+                    continue
+                app = str(entry.get("app") or "").strip()[:60]
+                summary = str(entry.get("summary") or "").strip()[:160]
+                body = str(entry.get("body") or "").strip()[:500]
+                if not summary and not body:
+                    continue
+                if app.lower() in DESKTOP_NOTIFY_OWN or summary.startswith("Phone Remote"):
+                    continue
+                if entry.get("transient"):
+                    continue
+                DESKTOP_NOTIFY.append({
+                    "id": key, "app": app or "Computer",
+                    "title": summary or (app or "Notification"),
+                    "text": body, "time": int(ts)})
+            if len(DESKTOP_NOTIFY_SEEN) > 600:
+                DESKTOP_NOTIFY_SEEN = set(list(DESKTOP_NOTIFY_SEEN)[-300:])
+
+
+# --------------------------------------------------------------------------
+# game clip replay buffer (gpu-screen-recorder replay mode)
+# --------------------------------------------------------------------------
+
+CLIP_DIR = os.path.expanduser(
+    os.path.join(os.environ.get("XDG_VIDEOS_DIR") or "~/Videos", "Game Clips"))
+CLIP_SECONDS = 30
+CLIP_LOCK = threading.Lock()
+CLIP = {"proc": None, "started": 0.0, "last": ""}
+
+
+def clip_available():
+    return bool(shutil.which("gpu-screen-recorder"))
+
+
+def _clip_files():
+    try:
+        return {name: os.path.getmtime(os.path.join(CLIP_DIR, name))
+                for name in os.listdir(CLIP_DIR)
+                if name.lower().endswith(".mp4")}
+    except OSError:
+        return {}
+
+
+def clip_start():
+    """Start buffering the last CLIP_SECONDS while a game is running."""
+    with CLIP_LOCK:
+        proc = CLIP.get("proc")
+        if proc is not None and proc.poll() is None:
+            return True
+        gsr = shutil.which("gpu-screen-recorder")
+        if not gsr:
+            return False
+        try:
+            os.makedirs(CLIP_DIR, mode=0o755, exist_ok=True)
+        except OSError:
+            return False
+        base = [
+            gsr, "-w", "screen", "-c", "mp4", "-r", str(CLIP_SECONDS),
+            "-replay-storage", "ram", "-bm", "cbr", "-q", "30000",
+            "-f", "60", "-restart-replay-on-save", "yes",
+        ]
+        log_path = os.path.join(RUNTIME, "game-clip.log")
+        proc = None
+        for extra in (["-a", "default_output"], []):
+            command = base + extra + ["-o", CLIP_DIR]
+            try:
+                log_handle = open(log_path, "ab", buffering=0)
+                proc = subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                                        stdout=log_handle, stderr=log_handle,
+                                        start_new_session=True, close_fds=True)
+                log_handle.close()
+            except OSError:
+                return False
+            time.sleep(0.8)
+            if proc.poll() is None:
+                break
+            proc = None
+        if proc is None:
+            return False
+        CLIP["proc"] = proc
+        CLIP["started"] = time.time()
+        return True
+
+
+def clip_stop():
+    with CLIP_LOCK:
+        proc = CLIP.get("proc")
+        CLIP["proc"] = None
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.send_signal(signal.SIGINT)
+    except (OSError, ValueError):
+        pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def clip_save():
+    """Ask the replay buffer to write the last seconds; return the new file."""
+    with CLIP_LOCK:
+        proc = CLIP.get("proc")
+        if proc is None or proc.poll() is not None:
+            return None
+    before = _clip_files()
+    try:
+        proc.send_signal(signal.SIGUSR1)
+    except (OSError, ValueError):
+        return None
+    deadline = time.time() + 6.0
+    candidate = None
+    while time.time() < deadline:
+        time.sleep(0.2)
+        after = _clip_files()
+        fresh = [(mtime, name) for name, mtime in after.items()
+                 if name not in before or after[name] > before.get(name, 0)]
+        if fresh:
+            candidate = max(fresh)[1]
+            # The file appears as soon as writing starts; wait until its size
+            # stops growing so the reply names a finished clip.
+            path = os.path.join(CLIP_DIR, candidate)
+            last_size = -1
+            for _ in range(40):
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = 0
+                if size > 0 and size == last_size:
+                    break
+                last_size = size
+                time.sleep(0.2)
+            CLIP["last"] = path
+            return path
+    return None
+
+
+GAME_HISTORY_LOCK = threading.Lock()
+GAME_HISTORY = []
+
+
+def game_history_record(data, fps):
+    cpu = data.get("cpu") or {}
+    gpu = data.get("gpu") or {}
+    sample = {"t": int(time.time()),
+              "fps": round(float(fps), 1) if isinstance(fps, (int, float)) else None,
+              "cpu": cpu.get("percent"), "cpuTemp": cpu.get("temp"),
+              "gpu": gpu.get("percent"), "gpuTemp": gpu.get("temp")}
+    with GAME_HISTORY_LOCK:
+        GAME_HISTORY.append(sample)
+        del GAME_HISTORY[:-90]
+        return list(GAME_HISTORY)
+
+
+def game_history():
+    with GAME_HISTORY_LOCK:
+        return list(GAME_HISTORY)
+
+
+def game_history_clear():
+    with GAME_HISTORY_LOCK:
+        GAME_HISTORY.clear()
+
+
 def game_watcher():
     while True:
-        run_capture_quiet(GAME_WATCHER.scan)
+        try:
+            active, changed = GAME_WATCHER.scan()
+            if active and GAME.get("active"):
+                if clip_available():
+                    clip_start()
+            else:
+                clip_stop()
+                game_history_clear()
+        except Exception:  # noqa: BLE001 - the watcher must keep running
+            pass
         time.sleep(1.0)
 
 
@@ -4085,7 +4462,9 @@ def presence_writer():
                    "game": GAME_WATCHER.state(),
                    # A phone waiting for the desktop user to allow the live
                    # view of the playing window (the bar asks allow / deny).
-                   "live": LIVE.presence()}
+                   "live": LIVE.presence(),
+                   # Presentation mode (black screen / laser overlay).
+                   "presentation": present_state()}
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as handle:
@@ -4316,7 +4695,11 @@ class Handler(BaseHTTPRequestHandler):
                      "live": LIVE.state(self.device),
                      # A fullscreen game is running: the phone can show the
                      # second screen (stats, FPS, volume).
-                     "game": GAME_WATCHER.state()}
+                     "game": GAME_WATCHER.state(),
+                     # Lock / presentation controls.
+                     "presentation": present_state(),
+                     # Recent notifications from this computer, for the phone.
+                     "desktopNotifications": desktop_notifications()}
             return self._send(200, state)
 
         if path == "/api/game":
@@ -4325,9 +4708,16 @@ class Handler(BaseHTTPRequestHandler):
             data = STATS.snapshot()
             game_state = GAME_WATCHER.state()
             data["game"] = game_state
-            data["fps"] = mangohud_log_fps(game_state.get("class", ""),
-                                           game_state.get("title", ""))
+            fps = mangohud_log_fps(game_state.get("class", ""),
+                                   game_state.get("title", ""))
+            data["fps"] = fps
             data["fpsReady"] = bool(mangohud_available())
+            data["clipReady"] = clip_available()
+            data["clipSeconds"] = CLIP_SECONDS
+            if game_state.get("active"):
+                data["history"] = game_history_record(data, fps)
+            else:
+                data["history"] = game_history()
             return self._send(200, data)
         if path == "/api/art":
             if not self._require_auth(query):
@@ -4750,14 +5140,46 @@ class Handler(BaseHTTPRequestHandler):
             size = os.path.getsize(path)
         except OSError:
             return self._send(404, {"error": "not found"})
-        self.send_response(200)
+        # A phone that lost the connection mid-file resumes with Range:
+        # bytes=<offset>- (the only form a resume needs).
+        start = 0
+        range_header = (self.headers.get("Range") or "").strip()
+        partial = False
+        if range_header.lower().startswith("bytes="):
+            spec = range_header[6:].split(",")[0].strip()
+            if spec.endswith("-") and spec[:-1].isdigit():
+                start = int(spec[:-1])
+                partial = True
+            else:
+                return self._send(416, {"error": "bad range"},
+                                  extra={"Content-Range": f"bytes */{size}"})
+        if start >= size and size > 0:
+            return self._send(416, {"error": "range not satisfiable"},
+                              extra={"Content-Range": f"bytes */{size}"})
+        if start < 0:
+            start = 0
+        length = size - start
+        if partial:
+            self.send_response(206)
+            self.send_header("Content-Range", f"bytes {start}-{size - 1}/{size}")
+        else:
+            self.send_response(200)
         self.send_header("Content-Type", "application/octet-stream")
-        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
         try:
             with open(path, "rb") as handle:
-                shutil.copyfileobj(handle, self.wfile, 65536)
+                if start:
+                    handle.seek(start)
+                remaining = length
+                while remaining > 0:
+                    chunk = handle.read(min(65536, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
         except (OSError, BrokenPipeError):
             pass
 
@@ -5340,6 +5762,54 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=shutdown_soon, daemon=True).start()
             return
 
+        if path == "/api/present":
+            action = str(body.get("action") or "")
+            if action == "lock":
+                ok = lock_session()
+                return self._send(200 if ok else 500,
+                                  {"ok": ok, "error": None if ok else "Could not lock the computer",
+                                   **present_state()})
+            if action == "on":
+                present_update(active=True)
+                return self._send(200, {"ok": True, **present_state()})
+            if action == "off":
+                present_update(active=False, black=False, laser=False)
+                return self._send(200, {"ok": True, **present_state()})
+            if action == "black":
+                current = present_state()
+                value = bool(body.get("value")) if "value" in body else not current.get("black")
+                present_update(black=value)
+                return self._send(200, {"ok": True, **present_state()})
+            if action == "laser":
+                current = present_state()
+                value = bool(body.get("value")) if "value" in body else not current.get("laser")
+                present_update(laser=value)
+                return self._send(200, {"ok": True, **present_state()})
+            if action in ("next", "prev"):
+                ok = present_key("Right" if action == "next" else "Left")
+                return self._send(200 if ok else 503,
+                                  {"ok": ok, "error": None if ok else "Could not send the key",
+                                   **present_state()})
+            return self._send(400, {"error": "unknown action"})
+
+        if path == "/api/game/clip":
+            if not GAME_WATCHER.state().get("active"):
+                return self._send(409, {"error": "No game is running"})
+            if not clip_available():
+                return self._send(409, {"error": "gpu-screen-recorder is not installed"})
+            clip_start()
+            path_saved = clip_save()
+            if not path_saved:
+                return self._send(500, {"error": "Could not save the clip"})
+            return self._send(200, {"ok": True, "name": os.path.basename(path_saved),
+                                    "dir": CLIP_DIR})
+
+        if path == "/api/desktop/notifications":
+            if str(body.get("action") or "") == "dismiss":
+                dismiss_desktop_notification(str(body.get("id") or ""))
+                return self._send(200, {"ok": True})
+            return self._send(400, {"error": "unknown action"})
+
         if path == "/api/notify/mute":
             muted = bool(body.get("muted"))
             ensure_runtime()
@@ -5369,6 +5839,12 @@ class Handler(BaseHTTPRequestHandler):
                 key = str(item.get("key", ""))[:256]
                 if not key:
                     continue
+                actions = []
+                if isinstance(item.get("actions"), list):
+                    for action_title in item["actions"][:4]:
+                        label = str(action_title)[:40].strip()
+                        if label:
+                            actions.append(label)
                 clean.append({"key": key, "app": app, "title": title,
                               "text": text,
                               # Capabilities come from the phone's real
@@ -5376,6 +5852,8 @@ class Handler(BaseHTTPRequestHandler):
                               # neither, so the bar must not offer Reply/Read.
                               "canReply": bool(item.get("canReply", False)),
                               "canRead": bool(item.get("canRead", False)),
+                              "call": bool(item.get("call", False)),
+                              "actions": actions,
                               "time": int(time.time())})
             write_device_notifications(self.device, clean)
             return self._send(200, {"ok": True, "count": len(clean)})
@@ -5383,7 +5861,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/notify/action":
             kind = body.get("kind")
             key = body.get("key")
-            if kind not in ("reply", "read") or not isinstance(key, str) or not key:
+            if kind not in ("reply", "read", "invoke") or not isinstance(key, str) or not key:
                 return self._send(400, {"error": "bad action"})
             key = key[:256]
             text = str(body.get("text", ""))[:2000]
@@ -5421,6 +5899,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": "reply not supported"})
             if kind == "read" and not target.get("canRead"):
                 return self._send(400, {"error": "read not supported"})
+            if kind == "invoke":
+                # Only an action the phone advertised for this call card.
+                allowed = target.get("actions") or []
+                if not target.get("call") or text not in allowed:
+                    return self._send(400, {"error": "action not supported"})
             action = {"kind": kind, "key": key, "text": text,
                       "time": int(time.time())}
             push_action(action, owner)
@@ -5690,6 +6173,8 @@ def serve(bind, port):
     threading.Thread(target=live_verify_loop, daemon=True).start()
     threading.Thread(target=hypr_event_loop, daemon=True).start()
     threading.Thread(target=game_watcher, daemon=True).start()
+    threading.Thread(target=desktop_notify_loop, daemon=True).start()
+    threading.Thread(target=present_pointer_loop, daemon=True).start()
     run_capture_quiet(ensure_mangohud_setup)
 
     try:
@@ -5702,6 +6187,13 @@ def serve(bind, port):
         # and the mirror window must never outlive the service that owns them.
         MIRROR.stop(quiet=True)
         LIVE.stop(quiet=True)
+        clip_stop()
+        present_update(active=False, black=False, laser=False)
+        for leftover in (PRESENT_POINTER_FILE,):
+            try:
+                os.unlink(leftover)
+            except OSError:
+                pass
         release_pointer()
         for path in (PID_FILE, STATE_FILE, os.path.join(RUNTIME, "presence.json"),
                      os.path.join(RUNTIME, "token")):

@@ -2,10 +2,10 @@
   "schemaVersion": 1,
   "id": "yhcramo.remote",
   "name": "Phone Remote",
-  "version": "1.4.30",
+  "version": "1.4.31",
   "author": "yhcramo",
   "license": "MIT",
-  "description": "Turn an Android phone into a trackpad, media remote, keyboard, clipboard and notification hub for this desktop — with file transfer, phone mirroring and QR pairing over your own Wi-Fi",
+  "description": "Turn an Android phone into a trackpad, media remote, keyboard, clipboard and notification hub for this desktop — with phone file sharing, mirroring, presentation controls and QR pairing over your own Wi-Fi",
   "kinds": [
     "bar-widget"
   ],
