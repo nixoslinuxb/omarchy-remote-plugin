@@ -1018,12 +1018,43 @@ def p2p_intro(sender, target):
             "to": target}
 
 
+def p2p_host_intro(target):
+    """A browse session for this computer to reach a phone's own listener.
+
+    The desktop app lists the phone's files and pulls them over the phone's
+    TLS listener, pinning the certificate the computer itself issued. The
+    token is only issued to the local client, is tied to one paired phone,
+    stays valid for its short TTL (the browse window uses it for listing and
+    fetching) and is revoked when the phone is unpaired.
+    """
+    if target == LOCAL_DEVICE:
+        return None
+    if target not in read_devices():
+        return None
+    endpoint = p2p_endpoint(target)
+    if endpoint is None:
+        return None
+    now = time.time()
+    token = secrets.token_urlsafe(24)
+    with P2P_LOCK:
+        for key, value in list(P2P_TOKENS.items()):
+            if now - value.get("at", 0) > P2P_TOKEN_TTL:
+                P2P_TOKENS.pop(key, None)
+        P2P_TOKENS[token] = {"from": LOCAL_DEVICE, "to": target, "at": now,
+                             "host": True}
+    entry = read_devices().get(target) or {}
+    return {"host": endpoint["host"], "port": endpoint["port"],
+            "fingerprint": endpoint["fingerprint"], "token": token,
+            "to": target, "name": entry.get("name") or "Phone"}
+
+
 def p2p_verify(token, recipient):
     """Who is allowed to talk to this recipient, or None when the token fails.
 
-    The grant is one-use: the token is consumed under P2P_LOCK while both peers
-    are still paired, so the same introduction cannot be verified twice and an
-    introduction issued before either phone was unpaired is refused.
+    Phone-to-phone grants are one-use: the token is consumed under P2P_LOCK
+    while both peers are still paired. A desktop browse grant is tied to the
+    one paired recipient and stays valid for its TTL (never consumed), and is
+    refused the moment the phone is unpaired.
     """
     if not isinstance(token, str) or not token:
         return None
@@ -1034,6 +1065,11 @@ def p2p_verify(token, recipient):
         if time.time() - entry.get("at", 0) > P2P_TOKEN_TTL:
             P2P_TOKENS.pop(token, None)
             return None
+        if entry.get("host"):
+            if recipient == LOCAL_DEVICE or recipient not in read_devices():
+                P2P_TOKENS.pop(token, None)
+                return None
+            return {"from": LOCAL_DEVICE, "fromName": "This computer"}
         sender = entry.get("from") or ""
         if not _p2p_peers_exist(sender, recipient):
             P2P_TOKENS.pop(token, None)
@@ -1932,6 +1968,8 @@ MIRROR_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                           "omarchy-mirror")
 MIRROR_VIEW_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                "omarchy-mirror-view")
+PHONE_FILES_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                               "omarchy-phone-files")
 
 
 class MirrorSession:
@@ -5046,6 +5084,19 @@ class Handler(BaseHTTPRequestHandler):
             cleared = clear_ring(self.device, ring_id)
             return self._send(200, {"ok": True, "stopped": cleared})
 
+        if path == "/api/phone/files/session":
+            # Only this computer's own desktop tools may ask for a handle to a
+            # phone's file listener; a phone never browses another phone this way.
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "local only"})
+            target = relay_phone(body.get("device"), self.device)
+            if target is None:
+                return self._send(404, {"error": "unknown device"})
+            intro = p2p_host_intro(target)
+            if intro is None:
+                return self._send(409, {"error": "phone is not reachable for file browsing — open Omarchy Remote on the phone"})
+            return self._send(200, intro)
+
         if path == "/api/p2p/credentials":
             if self.device == LOCAL_DEVICE:
                 return self._send(400, {"error": "phone only"})
@@ -5934,6 +5985,44 @@ def cmd_ring(args):
     return 0
 
 
+def cmd_files(args):
+    """Open the window that browses a phone's files and copies them here."""
+    devices = phone_devices()
+    if not devices:
+        print(f"{APP}: no phone paired yet — start the service and scan its QR", file=sys.stderr)
+        return 1
+    device_id = choose_device(args.device, devices)
+    if device_id is None and args.device:
+        print(f"{APP}: no phone named or identified by '{args.device}'", file=sys.stderr)
+        return 1
+    if device_id is None and len(devices) == 1:
+        device_id = devices[0]["id"]
+    if device_id is None:
+        device_id = ask_device("Browse files on which phone?", devices)
+        if device_id is None:
+            print(f"{APP}: no phone chosen", file=sys.stderr)
+            return 1
+    if not running_pid():
+        print(f"{APP}: service is not running", file=sys.stderr)
+        return 1
+    if not os.path.isfile(PHONE_FILES_BIN):
+        print(f"{APP}: omarchy-phone-files is missing", file=sys.stderr)
+        return 1
+    try:
+        command = [PHONE_FILES_BIN, "--device", device_id]
+        if not os.access(PHONE_FILES_BIN, os.X_OK):
+            command = [sys.executable, PHONE_FILES_BIN, "--device", device_id]
+        subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as error:
+        print(f"{APP}: could not open the file window: {error}", file=sys.stderr)
+        return 1
+    name = next((d["name"] for d in devices if d["id"] == device_id), "phone")
+    print(f"{APP}: opening phone files for {name}")
+    return 0
+
+
 def cmd_status(_args):
     pid = running_pid()
     if not pid:
@@ -5988,6 +6077,9 @@ def main(argv):
     ring_parser = sub.add_parser("ring")
     ring_parser.add_argument("--device", default="",
                              help="phone id or name; asked when several are paired")
+    files_parser = sub.add_parser("files")
+    files_parser.add_argument("--device", default="",
+                              help="phone id or name; asked when several are paired")
     live_allow = sub.add_parser("live-allow")
     live_allow.add_argument("--device", default="",
                             help="phone id or name whose live view is allowed")
@@ -6013,6 +6105,8 @@ def main(argv):
         return cmd_send(args)
     if args.cmd == "ring":
         return cmd_ring(args)
+    if args.cmd == "files":
+        return cmd_files(args)
     if args.cmd in ("live-allow", "live-deny"):
         args.allow = args.cmd == "live-allow"
         return cmd_live(args)

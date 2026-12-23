@@ -1,0 +1,834 @@
+#!/usr/bin/python3
+"""omarchy-phone-files — browse a paired phone's files and copy them here.
+
+Spawned by `omarchy-remote files` (or the bar's files button). The phone's own
+TLS listener serves read-only listings and file bytes; this computer pins the
+certificate it issued to that phone and copies the chosen files or whole
+folders into ~/Downloads/Phone Files/<phone>/<same folder path>.
+"""
+
+import argparse
+import datetime
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import ssl
+import subprocess
+import sys
+import threading
+import urllib.parse
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gdk, GLib, Gio, Gtk, Pango  # noqa: E402
+
+APP = "omarchy-phone-files"
+RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-remote")
+STATE_FILE = os.path.join(RUNTIME, "state.json")
+TOKEN_FILE = os.path.join(RUNTIME, "token")
+LOG_FILE = os.path.join(RUNTIME, "phone-files.log")
+TITLE = "Phone Files"
+
+CSS = """
+window {
+  background: #101315;
+  color: #e8e8e6;
+}
+headerbar {
+  background: #15191c;
+  border-bottom: 1px solid rgba(255,255,255,0.08);
+  box-shadow: none;
+}
+headerbar .title { font-weight: 600; }
+.pathbar {
+  padding: 8px 14px;
+  background: #121619;
+  border-bottom: 1px solid rgba(255,255,255,0.06);
+}
+.pathbar button {
+  background: transparent;
+  border: none;
+  box-shadow: none;
+  padding: 4px 8px;
+  color: #c9cece;
+  border-radius: 8px;
+}
+.pathbar button:hover { background: rgba(255,255,255,0.08); }
+.pathbar button.current { color: #ffffff; font-weight: 600; }
+.banner {
+  margin: 10px 14px 0 14px;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(158,206,106,0.10);
+  border: 1px solid rgba(158,206,106,0.28);
+  color: #d7e6c6;
+}
+.banner.error {
+  background: rgba(247,118,142,0.10);
+  border-color: rgba(247,118,142,0.35);
+  color: #ffd7de;
+}
+list {
+  background: transparent;
+}
+row {
+  padding: 8px 14px;
+  border-bottom: 1px solid rgba(255,255,255,0.05);
+}
+row:hover { background: rgba(255,255,255,0.04); }
+.entry-name { font-size: 14px; }
+.entry-meta { color: #8b9396; font-size: 11px; }
+row button.save {
+  padding: 6px;
+  min-width: 30px;
+  min-height: 30px;
+  border-radius: 10px;
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(255,255,255,0.10);
+  box-shadow: none;
+}
+row button.save:hover { background: rgba(158,206,106,0.20); }
+.bottom {
+  padding: 10px 14px;
+  background: #121619;
+  border-top: 1px solid rgba(255,255,255,0.07);
+}
+.bottom label { color: #9aa0a6; font-size: 12px; }
+.bottom button {
+  background: rgba(255,255,255,0.06);
+  border: 1px solid rgba(255,255,255,0.10);
+  box-shadow: none;
+  border-radius: 10px;
+  padding: 5px 10px;
+  min-height: 28px;
+}
+.bottom button:hover { background: rgba(255,255,255,0.12); }
+.bottom button.primary {
+  background: rgba(158,206,106,0.22);
+  border-color: rgba(158,206,106,0.45);
+  color: #eaf5dd;
+}
+.bottom button.primary:hover { background: rgba(158,206,106,0.32); }
+progressbar trough { background: rgba(255,255,255,0.08); border-radius: 6px; min-height: 6px; }
+progressbar progress { background: #9ece6a; border-radius: 6px; min-height: 6px; }
+"""
+
+
+def log(message):
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as handle:
+            handle.write(f"{datetime.datetime.now().strftime('%H:%M:%S')} {message}\n")
+    except OSError:
+        pass
+
+
+def notify(title, body):
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.run(["notify-send", "-a", APP, title, body],
+                       capture_output=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def human_size(size):
+    size = float(size or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return ""
+
+
+def normalize_fp(value):
+    return "".join(ch for ch in (value or "").upper() if ch in "0123456789ABCDEF")
+
+
+def local_request(method, path, payload=None, timeout=20):
+    """Call this computer's own service with the bar's local token."""
+    with open(STATE_FILE, encoding="utf-8") as handle:
+        state = json.load(handle)
+    with open(TOKEN_FILE, encoding="utf-8") as handle:
+        token = handle.read().strip()
+    context = ssl.create_default_context()
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    connection = http.client.HTTPSConnection(
+        state.get("bind") or "127.0.0.1", int(state.get("port") or 8765),
+        context=context, timeout=timeout)
+    headers = {"X-Token": token}
+    body = None
+    if payload is not None:
+        body = json.dumps(payload)
+        headers["Content-Type"] = "application/json"
+    connection.request(method, path, body=body, headers=headers)
+    response = connection.getresponse()
+    data = response.read()
+    connection.close()
+    try:
+        parsed = json.loads(data or b"{}")
+    except ValueError:
+        parsed = {}
+    return response.status, parsed
+
+
+class PhoneError(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class PinnedConnection(http.client.HTTPSConnection):
+    """HTTPS to the phone, accepting only the certificate the computer issued."""
+
+    def __init__(self, host, port, fingerprint, timeout=20):
+        super().__init__(host, port, context=ssl._create_unverified_context(),
+                         timeout=timeout)
+        self._pin = normalize_fp(fingerprint)
+
+    def connect(self):
+        super().connect()
+        der = self.sock.getpeercert(binary_form=True) or b""
+        actual = hashlib.sha256(der).hexdigest().upper()
+        if not self._pin or actual != self._pin:
+            self.close()
+            raise OSError("Phone certificate does not match the paired fingerprint")
+
+
+class PhoneClient:
+    """Listings and file downloads from one phone's TLS listener."""
+
+    def __init__(self, device_id):
+        self.device_id = device_id
+        self.session = None
+        self.lock = threading.Lock()
+
+    def refresh_session(self):
+        try:
+            status, data = local_request(
+                "POST", "/api/phone/files/session", {"device": self.device_id})
+        except (OSError, ValueError) as error:
+            raise PhoneError("service", "The remote service is not reachable on this computer.") from error
+        if status != 200 or not data.get("host") or not data.get("token"):
+            message = data.get("error") or "The phone is not reachable for file browsing."
+            if status == 404:
+                raise PhoneError("device", "This phone is no longer paired.")
+            raise PhoneError("unreachable", message)
+        with self.lock:
+            self.session = dict(data)
+        return self.session
+
+    def _connect(self, timeout=20):
+        with self.lock:
+            session = dict(self.session) if self.session else None
+        if session is None:
+            session = self.refresh_session()
+        host = session["host"]
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        return PinnedConnection(host, int(session["port"]), session["fingerprint"],
+                                timeout=timeout), session["token"]
+
+    def _get(self, path, timeout=20):
+        """GET with one session refresh if the phone refused the token."""
+        last_error = None
+        for attempt in range(2):
+            connection, token = self._connect(timeout=timeout)
+            try:
+                connection.request("GET", path, headers={
+                    "X-P2P-Token": token, "Connection": "close"})
+                response = connection.getresponse()
+                if response.status == 403 and attempt == 0:
+                    response.read()
+                    connection.close()
+                    self.refresh_session()
+                    continue
+                return connection, response
+            except (OSError, http.client.HTTPException) as error:
+                last_error = error
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+                if attempt == 0:
+                    # The phone may have restarted its listener on a new port.
+                    try:
+                        self.refresh_session()
+                    except PhoneError:
+                        pass
+                    continue
+                break
+        raise PhoneError("unreachable",
+                         "Could not reach the phone. Keep Omarchy Remote open on it, then press Refresh.") from last_error
+
+    def list(self, path):
+        query = urllib.parse.urlencode({"path": path})
+        connection, response = self._get(f"/p2p/fs/list?{query}")
+        try:
+            raw = response.read()
+        finally:
+            connection.close()
+        try:
+            data = json.loads(raw or b"{}")
+        except ValueError:
+            data = {}
+        if response.status == 403 and data.get("error") == "permission":
+            raise PhoneError("permission",
+                             "Allow files access on the phone: open Omarchy Remote and tap "
+                             "\"Share phone files\", then press Refresh here.")
+        if response.status != 200:
+            raise PhoneError("phone", data.get("error") or f"Could not list the folder ({response.status}).")
+        return data
+
+    def fetch(self, path, target):
+        """Download one file to `target` (atomically via a .part file)."""
+        query = urllib.parse.urlencode({"path": path})
+        connection, response = self._get(f"/p2p/fs/get?{query}", timeout=30)
+        try:
+            if response.status == 403:
+                raw = response.read()
+                try:
+                    data = json.loads(raw or b"{}")
+                except ValueError:
+                    data = {}
+                if data.get("error") == "permission":
+                    raise PhoneError("permission",
+                                     "Allow files access on the phone: open Omarchy Remote and "
+                                     "tap \"Share phone files\".")
+                raise PhoneError("phone", "The phone refused the download.")
+            if response.status != 200:
+                raise PhoneError("phone", f"The phone could not send this file ({response.status}).")
+            expected = response.getheader("Content-Length")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            part = target.with_name(target.name + ".part")
+            written = 0
+            try:
+                with open(part, "wb") as handle:
+                    while True:
+                        chunk = response.read(65536)
+                        if not chunk:
+                            break
+                        handle.write(chunk)
+                        written += len(chunk)
+                if expected is not None and str(written) != str(expected):
+                    raise PhoneError("phone", "The download was cut short.")
+                os.replace(part, target)
+                return written
+            except (OSError, http.client.HTTPException) as error:
+                try:
+                    if part.exists():
+                        part.unlink()
+                except OSError:
+                    pass
+                raise PhoneError("unreachable", "The phone stopped sending this file.") from error
+            except BaseException:
+                try:
+                    if part.exists():
+                        part.unlink()
+                except OSError:
+                    pass
+                raise
+        finally:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+
+def safe_segment(name):
+    cleaned = "".join(ch for ch in str(name) if ch not in "/\\\x00").strip()
+    if cleaned in ("", ".", ".."):
+        return "_"
+    return cleaned[:120]
+
+
+def safe_local_path(base, relative):
+    parts = [part for part in str(relative).replace("\\", "/").split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise PhoneError("phone", "The phone sent an unsafe path.")
+    target = base.joinpath(*[safe_segment(part) for part in parts])
+    resolved_base = base.resolve()
+    resolved = target.resolve()
+    if resolved != resolved_base and resolved_base not in resolved.parents:
+        raise PhoneError("phone", "The phone sent an unsafe path.")
+    return target
+
+
+class PhoneFilesWindow(Gtk.ApplicationWindow):
+    def __init__(self, app, device_id):
+        super().__init__(application=app, title=TITLE)
+        self.device_id = device_id
+        self.client = PhoneClient(device_id)
+        self.phone_name = "Phone"
+        self.path = ""
+        self.entries = []
+        self.selected = set()
+        self.busy = False
+        self.current_folder = None
+        self.dest_root = Path.home() / "Downloads" / "Phone Files"
+        self.set_default_size(920, 640)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider,
+            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        # -- header ----------------------------------------------------------
+        header = Gtk.HeaderBar()
+        header.set_show_title_buttons(True)
+        self.title_label = Gtk.Label(label="Phone Files")
+        self.title_label.add_css_class("title")
+        header.set_title_widget(self.title_label)
+        self.up_button = Gtk.Button.new_from_icon_name("go-up-symbolic")
+        self.up_button.set_tooltip_text("Up one folder")
+        self.up_button.connect("clicked", lambda *_: self.go_up())
+        self.refresh_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+        self.refresh_button.set_tooltip_text("Refresh")
+        self.refresh_button.connect("clicked", lambda *_: self.reload())
+        header.pack_start(self.up_button)
+        header.pack_end(self.refresh_button)
+        self.set_titlebar(header)
+
+        # -- path breadcrumbs and banner -------------------------------------
+        self.path_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+        self.path_box.add_css_class("pathbar")
+        self.path_box.set_hexpand(True)
+
+        self.banner = Gtk.Label()
+        self.banner.add_css_class("banner")
+        self.banner.set_wrap(True)
+        self.banner.set_xalign(0.0)
+        self.banner.set_visible(False)
+
+        # -- file list -------------------------------------------------------
+        self.listbox = Gtk.ListBox()
+        self.listbox.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.listbox.set_activate_on_single_click(True)
+        self.listbox.connect("row-activated", self.on_row_activated)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_hexpand(True)
+        scroller.set_vexpand(True)
+        scroller.set_child(self.listbox)
+
+        self.empty_label = Gtk.Label(label="This folder is empty")
+        self.empty_label.set_vexpand(True)
+        self.empty_label.set_vexpand_set(True)
+        self.empty_label.add_css_class("entry-meta")
+        self.empty_label.set_visible(False)
+
+        content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        content.append(self.path_box)
+        content.append(self.banner)
+        content.append(scroller)
+        content.append(self.empty_label)
+
+        # -- bottom bar: destination, progress, save selected ----------------
+        bottom = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        bottom.add_css_class("bottom")
+        self.dest_label = Gtk.Label()
+        self.dest_label.set_hexpand(True)
+        self.dest_label.set_xalign(0.0)
+        self.dest_label.set_ellipsize(Pango.EllipsizeMode.END)
+        self.change_button = Gtk.Button(label="Change…")
+        self.change_button.set_tooltip_text("Choose where copies are saved")
+        self.change_button.connect("clicked", self.on_change_dest)
+        self.save_button = Gtk.Button(label="Save selected")
+        self.save_button.add_css_class("primary")
+        self.save_button.connect("clicked", lambda *_: self.download_selected())
+        bottom.append(self.dest_label)
+        bottom.append(self.change_button)
+        bottom.append(self.save_button)
+
+        self.progress = Gtk.ProgressBar()
+        self.progress.set_visible(False)
+        self.status_label = Gtk.Label()
+        self.status_label.set_xalign(0.0)
+        self.status_label.set_hexpand(True)
+        self.status_label.set_ellipsize(Pango.EllipsizeMode.END)
+        progress_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        progress_row.set_margin_start(14)
+        progress_row.set_margin_end(14)
+        progress_row.set_margin_bottom(8)
+        self.progress.set_hexpand(True)
+        progress_row.append(self.progress)
+        progress_row.append(self.status_label)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.append(content)
+        root.append(progress_row)
+        root.append(bottom)
+        self.set_child(root)
+
+        self.update_dest_label()
+        self.reload()
+
+    # -- helpers -------------------------------------------------------------
+
+    def set_banner(self, text, error=True):
+        if not text:
+            self.banner.set_visible(False)
+            return
+        self.banner.set_text(text)
+        if error:
+            self.banner.add_css_class("error")
+        else:
+            self.banner.remove_css_class("error")
+        self.banner.set_visible(True)
+
+    def set_status(self, text):
+        self.status_label.set_text(text or "")
+
+    def update_dest_label(self):
+        self.dest_label.set_text(f"Saves to {self.dest_root}/{safe_segment(self.phone_name)}")
+
+    def target_root(self):
+        return self.dest_root / safe_segment(self.phone_name)
+
+    def run_async(self, work, done, fail):
+        """Run `work()` on a worker thread and deliver the outcome on the UI."""
+        def runner():
+            try:
+                result = work()
+            except PhoneError as error:
+                GLib.idle_add(lambda: fail(error) or False)
+                return
+            except Exception as error:  # noqa: BLE001 - show any failure in the window
+                log(f"unexpected: {error!r}")
+                GLib.idle_add(lambda: fail(PhoneError("error", str(error) or "Something went wrong.")) or False)
+                return
+            GLib.idle_add(lambda: done(result) or False)
+        threading.Thread(target=runner, daemon=True).start()
+
+    # -- listing -------------------------------------------------------------
+
+    def reload(self):
+        if self.busy:
+            return
+        self.set_banner("")
+        path = self.path
+        self.set_status("Loading…")
+        self.refresh_button.set_sensitive(False)
+
+        def work():
+            data = self.client.list(path)
+            with self.client.lock:
+                session = self.client.session or {}
+            return data, session.get("name") or self.phone_name
+
+        def done(result):
+            data, name = result
+            if name and name != self.phone_name:
+                self.phone_name = name
+                self.set_title(f"{TITLE} — {name}")
+                self.update_dest_label()
+            self.refresh_button.set_sensitive(True)
+            self.path = data.get("path", path)
+            self.entries = data.get("entries") or []
+            self.selected = set()
+            self.render_entries()
+            self.render_path()
+            self.set_status(f"{len(self.entries)} item" + ("" if len(self.entries) == 1 else "s")
+                            + (" · list shortened" if data.get("truncated") else ""))
+            return False
+
+        def fail(error):
+            self.refresh_button.set_sensitive(True)
+            self.set_status("")
+            self.set_banner(str(error), error=True)
+            self.entries = []
+            self.render_entries()
+            return False
+
+        self.run_async(work, done, fail)
+
+    def render_path(self):
+        while True:
+            child = self.path_box.get_first_child()
+            if child is None:
+                break
+            self.path_box.remove(child)
+        parts = [part for part in self.path.split("/") if part]
+        crumbs = [("Storage", "")] + [(part, "/".join(parts[:index + 1]))
+                                      for index, part in enumerate(parts)]
+        for index, (label, target) in enumerate(crumbs):
+            button = Gtk.Button(label=label)
+            if index == len(crumbs) - 1:
+                button.add_css_class("current")
+            button.connect("clicked", lambda _b, t=target: self.navigate(t))
+            self.path_box.append(button)
+            if index < len(crumbs) - 1:
+                arrow = Gtk.Label(label="›")
+                arrow.add_css_class("entry-meta")
+                self.path_box.append(arrow)
+        self.up_button.set_sensitive(bool(parts) and not self.busy)
+
+    def render_entries(self):
+        while True:
+            row = self.listbox.get_first_child()
+            if row is None:
+                break
+            self.listbox.remove(row)
+        self.empty_label.set_visible(not self.entries)
+        for entry in self.entries:
+            name = entry.get("name") or ""
+            is_dir = bool(entry.get("dir"))
+            row = Gtk.ListBoxRow()
+            row.entry = entry
+            box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            box.set_margin_top(2)
+            box.set_margin_bottom(2)
+            icon_name = "folder-symbolic" if is_dir else "text-x-generic-symbolic"
+            icon = Gtk.Image.new_from_icon_name(icon_name)
+            icon.set_pixel_size(20)
+            box.append(icon)
+            text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+            text.set_hexpand(True)
+            title = Gtk.Label(label=name)
+            title.add_css_class("entry-name")
+            title.set_xalign(0.0)
+            title.set_ellipsize(Pango.EllipsizeMode.END)
+            meta_bits = []
+            if not is_dir:
+                meta_bits.append(human_size(entry.get("size", 0)))
+            mtime = entry.get("mtime") or 0
+            if mtime:
+                meta_bits.append(datetime.datetime.fromtimestamp(mtime).strftime("%Y-%m-%d %H:%M"))
+            if is_dir:
+                meta_bits.insert(0, "Folder")
+            meta = Gtk.Label(label=" · ".join(meta_bits))
+            meta.add_css_class("entry-meta")
+            meta.set_xalign(0.0)
+            text.append(title)
+            text.append(meta)
+            box.append(text)
+            check = Gtk.CheckButton()
+            check.set_tooltip_text("Select for saving")
+            check.set_active(False)
+            check.connect("toggled", lambda button, n=name: self.on_select(n, button.get_active()))
+            box.append(check)
+            save = Gtk.Button.new_from_icon_name("document-save-symbolic")
+            save.add_css_class("save")
+            save.set_tooltip_text("Save this folder here" if is_dir else "Save this file here")
+            save.connect("clicked", lambda _b, e=entry: self.download_entries([e]))
+            box.append(save)
+            row.set_child(box)
+            row.set_activatable(is_dir)
+            self.listbox.append(row)
+        self.update_save_button()
+
+    def on_select(self, name, active):
+        if active:
+            self.selected.add(name)
+        else:
+            self.selected.discard(name)
+        self.update_save_button()
+
+    def update_save_button(self):
+        count = len(self.selected)
+        if count and not self.busy:
+            self.save_button.set_label(f"Save selected ({count})")
+        else:
+            self.save_button.set_label("Save selected")
+        self.save_button.set_sensitive(count > 0 and not self.busy)
+
+    def on_row_activated(self, _listbox, row):
+        entry = getattr(row, "entry", None)
+        if not entry or not entry.get("dir") or self.busy:
+            return
+        child = entry.get("name") or ""
+        self.navigate("/".join(part for part in (self.path, child) if part))
+
+    def navigate(self, path):
+        if self.busy:
+            return
+        self.path = path
+        self.reload()
+
+    def go_up(self):
+        if not self.path:
+            return
+        parts = self.path.split("/")
+        self.navigate("/".join(parts[:-1]))
+
+    # -- destination ---------------------------------------------------------
+
+    def on_change_dest(self, _button):
+        if self.busy:
+            return
+        try:
+            dialog = Gtk.FileDialog()
+            dialog.set_title("Save phone files in")
+            dialog.set_initial_folder(Gio.File.new_for_path(str(self.dest_root)))
+        except Exception:  # noqa: BLE001 - older GTK without Gtk.FileDialog
+            self.set_banner("Folder picker is not available on this GTK version; "
+                            "saving to Downloads/Phone Files.", error=False)
+            return
+
+        def finished(source, result):
+            try:
+                folder = source.select_folder_finish(result)
+                path = folder.get_path() if folder else None
+            except Exception:  # noqa: BLE001 - user cancelled
+                return
+            if path:
+                self.dest_root = Path(path)
+                self.update_dest_label()
+
+        dialog.select_folder(self, None, finished)
+
+    # -- downloads -----------------------------------------------------------
+
+    def download_selected(self):
+        chosen = [entry for entry in self.entries if entry.get("name") in self.selected]
+        if chosen:
+            self.download_entries(chosen)
+
+    def download_entries(self, chosen):
+        if self.busy or not chosen:
+            return
+        self.busy = True
+        self.set_banner("")
+        self.save_button.set_sensitive(False)
+        self.refresh_button.set_sensitive(False)
+        self.change_button.set_sensitive(False)
+        self.up_button.set_sensitive(False)
+        self.progress.set_visible(True)
+        self.progress.set_fraction(0.0)
+        dest_root = self.target_root()
+        base = self.path
+        progress = {"bytes": 0, "total": 0, "files": 0, "folders": 0}
+
+        def report(label):
+            def apply():
+                self.set_status(label)
+                if progress["total"] > 0:
+                    self.progress.set_fraction(min(1.0, progress["bytes"] / progress["total"]))
+                return False
+            GLib.idle_add(apply)
+
+        def work():
+            saved_files = 0
+            failures = []
+            for entry in chosen:
+                name = entry.get("name") or ""
+                rel = "/".join(part for part in (base, name) if part)
+                if entry.get("dir"):
+                    self._download_folder(rel, dest_root, progress, report, failures)
+                    saved_files += 1
+                else:
+                    target = safe_local_path(dest_root, rel)
+                    progress["total"] += int(entry.get("size") or 0)
+                    report(f"Saving {name}…")
+                    try:
+                        size = self.client.fetch(rel, target)
+                        progress["bytes"] += size
+                        saved_files += 1
+                    except PhoneError as error:
+                        failures.append(f"{name}: {error}")
+                    progress["files"] += 1
+                    report(f"Saved {progress['files']} file"
+                           + ("" if progress["files"] == 1 else "s") + "…")
+            return saved_files, failures, dest_root
+
+        def done(result):
+            saved, failures, destination = result
+            self.busy = False
+            self.progress.set_visible(False)
+            self.progress.set_fraction(0.0)
+            self.refresh_button.set_sensitive(True)
+            self.change_button.set_sensitive(True)
+            self.up_button.set_sensitive(bool(self.path))
+            self.update_save_button()
+            if failures:
+                self.set_banner(f"Copied with problems: {failures[0]}"
+                                + (f" (+{len(failures) - 1} more)" if len(failures) > 1 else ""),
+                                error=True)
+                self.set_status(f"Copied with problems to {destination}")
+            else:
+                self.set_status(f"Copied to {destination}")
+                self.set_banner(f"Saved to {destination}", error=False)
+                notify("Phone Files", f"Copied to {destination}")
+            return False
+
+        def fail(error):
+            self.busy = False
+            self.progress.set_visible(False)
+            self.refresh_button.set_sensitive(True)
+            self.change_button.set_sensitive(True)
+            self.up_button.set_sensitive(bool(self.path))
+            self.update_save_button()
+            self.set_status("")
+            self.set_banner(str(error), error=True)
+            return False
+
+        self.run_async(work, done, fail)
+
+    def _download_folder(self, rel_dir, dest_root, progress, report, failures):
+        """Walk one folder on the phone and fetch every file inside it."""
+        queue = [rel_dir]
+        visited = 0
+        while queue:
+            current = queue.pop(0)
+            visited += 1
+            if visited > 20000:
+                failures.append(f"{rel_dir}: too many folders")
+                return
+            try:
+                data = self.client.list(current)
+            except PhoneError as error:
+                failures.append(f"{current}: {error}")
+                continue
+            for entry in data.get("entries") or []:
+                name = entry.get("name") or ""
+                child = "/".join(part for part in (current, name) if part)
+                if entry.get("dir"):
+                    queue.append(child)
+                    progress["folders"] += 1
+                    report(f"Scanning {name}…")
+                else:
+                    progress["total"] += int(entry.get("size") or 0)
+                    report(f"Saving {name}…")
+                    try:
+                        target = safe_local_path(dest_root, child)
+                        size = self.client.fetch(child, target)
+                        progress["bytes"] += size
+                        progress["files"] += 1
+                    except PhoneError as error:
+                        failures.append(f"{child}: {error}")
+                    report(f"Saved {progress['files']} file"
+                           + ("" if progress['files'] == 1 else "s") + "…")
+
+
+class PhoneFilesApp(Gtk.Application):
+    def __init__(self, device_id):
+        super().__init__(application_id="org.omarchyremote.PhoneFiles")
+        self.device_id = device_id
+
+    def do_activate(self):
+        window = PhoneFilesWindow(self, self.device_id)
+        window.present()
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", default="", help="id of the paired phone")
+    args = parser.parse_args()
+    if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
+        print(f"{APP}: the remote service is not running", file=sys.stderr)
+        return 1
+    if not args.device:
+        print(f"{APP}: --device is required", file=sys.stderr)
+        return 2
+    return PhoneFilesApp(args.device).run([sys.argv[0]])
+
+
+if __name__ == "__main__":
+    sys.exit(main())

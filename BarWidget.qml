@@ -379,6 +379,17 @@ BarWidget {
     command: [root.bin, "ring", "--device", root.ringTarget]
   }
 
+  // Opens the window that browses one phone's files and copies them here.
+  property string filesTarget: ""
+  function browseFiles(id) {
+    filesTarget = String(id)
+    filesProc.running = true
+  }
+  Process {
+    id: filesProc
+    command: [root.bin, "files", "--device", root.filesTarget]
+  }
+
   Timer {
     id: settle
     interval: 700
@@ -579,7 +590,16 @@ BarWidget {
               font.pixelSize: Style.font.caption
               elide: Text.ElideRight
               width: parent.width - Style.space(7) - Style.space(16)
-                     - (modelData.online ? Style.space(28) + Style.space(8) : 0)
+                     - (modelData.online ? Style.space(28) * 2 + Style.space(16) : 0)
+            }
+
+            GlassIconButton {
+              visible: modelData.online
+              boxSize: Style.space(28)
+              glyphSize: Style.space(14)
+              iconSource: Qt.resolvedUrl("icons/files.svg")
+              tooltip: "Browse files on " + modelData.name
+              onClicked: root.browseFiles(modelData.id)
             }
 
             GlassIconButton {

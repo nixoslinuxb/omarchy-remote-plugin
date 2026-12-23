@@ -149,6 +149,22 @@ the paired connection — no adb, no scrcpy.
   2 GiB / 200 files queued per recipient), while files the computer itself
   sends stay unlimited. A phone only ever sees its own clipboard, file queue
   and notification cards.
+- **Phone files**: each online phone's row in the bar has a **files** button
+  (and `omarchy-remote files --device <phone>` does the same from a terminal).
+  It opens a window that browses the phone's shared storage — folders and files
+  with size and date — and copies what you pick to this computer under
+  `~/Downloads/Phone Files/<phone>/` keeping the same folder path. A single
+  file or a whole folder can be saved with one click, or tick several rows and
+  **Save selected**; the destination can be changed with **Change…**. The
+  phone's `DCIM`, `Download`, `Documents` and other shared folders appear at
+  the top level; hidden names are skipped and a folder list is capped at 2000
+  entries (long folder copies stop after 20000 folders). The
+  browse traffic goes straight to the phone's own TLS listener, pinned to the
+  certificate this computer issued; the desktop app gets a short-lived browse
+  token that only the local client can request and that is revoked when the
+  phone is unpaired. On the phone, sharing files needs Android's **all files
+  access** grant, turned on from the app's **Share phone files** card; until
+  then the phone refuses with a permission error and shows a notification.
 - **Battery and finding the phone**: the bar shows each online phone's battery
   (with a charging mark) and has a **ring** button per phone; `omarchy-remote
   ring --device <phone>` does the same from a terminal. The phone rings and
