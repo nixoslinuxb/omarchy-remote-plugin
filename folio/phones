@@ -41,6 +41,9 @@ for device_id, entry in (devices or {}).items():
         "icon": "peer",
         "subtitle": "online" if online.get(device_id) else "offline",
         "details": details,
+        # Opening a phone mounts its storage read-only under ~/Phones and
+        # lands in that folder, so its files can be browsed and copied here.
+        "open": {"run": ["./open", device_id]},
     })
 
 items.sort(key=lambda item: item["name"].lower())

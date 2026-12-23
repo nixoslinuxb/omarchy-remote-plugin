@@ -13,6 +13,7 @@ mkdir -p "$target"
 install -m 0644 "$here/folio/manifest.json" "$target/manifest.json"
 install -m 0755 "$here/folio/phones" "$target/phones"
 install -m 0755 "$here/folio/send" "$target/send"
+install -m 0755 "$here/folio/open" "$target/open"
 if [ -d "$here/folio/i18n" ]; then
     mkdir -p "$target/i18n"
     for catalog in "$here"/folio/i18n/*.json; do

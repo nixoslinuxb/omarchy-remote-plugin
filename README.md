@@ -149,6 +149,17 @@ the paired connection — no adb, no scrcpy.
   2 GiB / 200 files queued per recipient), while files the computer itself
   sends stay unlimited. A phone only ever sees its own clipboard, file queue
   and notification cards.
+- **Phones as mounted folders**: every paired phone also appears under
+  **Phones** in Folio's sidebar (and in the file manager as `~/Phones/<phone>`).
+  Opening one mounts the phone's shared storage read-only over FUSE
+  (`omarchy-phone-fuse`, started by `omarchy-remote phone-mount --device
+  <phone>`, or the plugin's `open` command), so its folders can be browsed,
+  previewed and copied to the computer like any mounted drive — a file or a
+  whole folder tree with `cp -r`, drag-and-drop or Folio's own copy. The mount
+  talks to the phone's TLS listener over the pinned certificate and unmounts
+  when the phone is unpaired, the service stops, or the session ends. Folders
+  Android reserves (`Android/data`, …) show as permission denied. Needs
+  `fuse3` (already present on Omarchy).
 - **Phone files**: each online phone's row in the bar has a **files** button
   (and `omarchy-remote files --device <phone>` does the same from a terminal).
   It opens a window that browses the phone's shared storage — folders and files
@@ -206,6 +217,7 @@ the paired connection — no adb, no scrcpy.
   the service refuses to start otherwise)
 - `python3` with `python-gobject` (already present on Omarchy)
 - `openssl`, `qrencode`, `wl-clipboard`, PipeWire (`wpctl`)
+- `fuse3` (`fusermount3`, `libfuse3`) for mounted phone folders
 - `ffmpeg` for **Mirror**. It decodes the phone's H.265 (HEVC) stream and uses
   the GPU where ffmpeg can: `cuda` (NVIDIA), `vaapi` (AMD/Intel) or, failing
   both, the CPU. Check with `ffmpeg -hwaccels`.

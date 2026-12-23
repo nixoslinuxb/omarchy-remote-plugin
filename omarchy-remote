@@ -1970,6 +1970,9 @@ MIRROR_VIEW_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                "omarchy-mirror-view")
 PHONE_FILES_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                "omarchy-phone-files")
+PHONE_FUSE_BIN = os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                              "omarchy-phone-fuse")
+PHONE_MOUNTS_DIR = os.path.join(os.path.expanduser("~"), "Phones")
 
 
 class MirrorSession:
@@ -5297,6 +5300,10 @@ class Handler(BaseHTTPRequestHandler):
             # it: drop the endpoint and every outstanding introduction that
             # names this phone as sender or recipient, and its TLS material.
             p2p_revoke(device_id)
+            try:
+                phone_mount_remove(device_id)
+            except OSError:
+                pass
             for cert_path, key_path in (p2p_cert_paths(device_id),):
                 for path in (cert_path, key_path):
                     try:
@@ -5789,6 +5796,7 @@ def cmd_start(args):
 
 
 def cmd_stop(_args):
+    phone_mount_remove_all()
     pid = running_pid()
     if not pid:
         print(f"{APP}: not running")
@@ -5985,6 +5993,154 @@ def cmd_ring(args):
     return 0
 
 
+def _mount_name_for(device_id, devices):
+    """A filesystem-safe folder name for one phone inside ~/Phones."""
+    entry = devices.get(device_id) or {}
+    raw = (entry.get("name") or "Phone").strip() or "Phone"
+    cleaned = re.sub(r"[^\w .()+-]+", "_", raw, flags=re.UNICODE).strip(" .") or "Phone"
+    cleaned = cleaned[:48]
+    others = {(d or {}).get("name") or "Phone"
+              for key, d in devices.items() if key != device_id}
+    if cleaned in others or cleaned.lower() in {o.lower() for o in others}:
+        cleaned = f"{cleaned} ({device_id[-4:]})"
+    return cleaned
+
+
+def phone_mount_point(device_id):
+    devices = read_devices()
+    return os.path.join(PHONE_MOUNTS_DIR, _mount_name_for(device_id, devices))
+
+
+def _is_mounted(path):
+    try:
+        return os.path.ismount(path)
+    except OSError:
+        return False
+
+
+def phone_mount_ensure(device_id):
+    """Make the phone's storage available as a read-only FUSE mount."""
+    if not device_id or device_id == LOCAL_DEVICE:
+        return False, "not a phone"
+    devices = read_devices()
+    if device_id not in devices:
+        return False, "This phone is no longer paired."
+    if not running_pid():
+        return False, "The remote service is not running."
+    reachable = False
+    try:
+        status, state = local_https_request("GET", "/api/state")
+        if status == 200:
+            for item in state.get("devices") or []:
+                if item.get("id") == device_id and item.get("p2p"):
+                    reachable = True
+                    break
+    except (OSError, ValueError):
+        reachable = False
+    if not reachable:
+        return False, ("Open Omarchy Remote on the phone so it can share files, "
+                       "then try again.")
+    if not os.path.isfile(PHONE_FUSE_BIN):
+        return False, "omarchy-phone-fuse is missing."
+    mountpoint = phone_mount_point(device_id)
+    if _is_mounted(mountpoint):
+        return True, mountpoint
+    try:
+        os.makedirs(PHONE_MOUNTS_DIR, mode=0o755, exist_ok=True)
+        os.makedirs(mountpoint, mode=0o755, exist_ok=True)
+    except OSError as error:
+        return False, f"Cannot create {mountpoint}: {error}"
+    command = [sys.executable, PHONE_FUSE_BIN, "--device", device_id,
+               "--mount", mountpoint, "--name",
+               (devices.get(device_id) or {}).get("name") or "Phone"]
+    log_path = os.path.join(RUNTIME, "phone-fuse-launch.log")
+    try:
+        log_handle = open(log_path, "ab", buffering=0)
+        subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                         stdout=log_handle, stderr=log_handle,
+                         start_new_session=True, close_fds=True)
+        log_handle.close()
+    except OSError as error:
+        return False, f"Cannot start the phone mount: {error}"
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        if _is_mounted(mountpoint):
+            return True, mountpoint
+        time.sleep(0.1)
+    return False, "The phone mount did not come up. Check that FUSE is available."
+
+
+def _unmount_path(mountpoint):
+    if not mountpoint or not _is_mounted(mountpoint):
+        return
+    for command in (["fusermount3", "-u", "-z", mountpoint],
+                    ["fusermount", "-u", "-z", mountpoint]):
+        if not shutil.which(command[0]):
+            continue
+        try:
+            subprocess.run(command, capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if not _is_mounted(mountpoint):
+            break
+
+
+def phone_mount_remove(device_id):
+    mountpoint = phone_mount_point(device_id)
+    _unmount_path(mountpoint)
+    try:
+        if os.path.isdir(mountpoint) and not os.listdir(mountpoint):
+            os.rmdir(mountpoint)
+    except OSError:
+        pass
+
+
+def phone_mount_remove_all():
+    """Unmount every phone mount under ~/Phones (service stop / cleanup)."""
+    mounts = []
+    try:
+        with open("/proc/self/mountinfo", encoding="utf-8") as handle:
+            for line in handle:
+                left, sep, right = line.partition(" - ")
+                if not sep:
+                    continue
+                fields = left.split()
+                mountpoint = fields[4].replace("\\040", " ")
+                fstype = right.split()[0] if right.split() else ""
+                if mountpoint.startswith(PHONE_MOUNTS_DIR + os.sep) and (
+                        fstype == "fuse.omarchy-phone" or "omarchy-phone-fuse" in right):
+                    mounts.append(mountpoint)
+    except OSError:
+        pass
+    for mountpoint in mounts:
+        _unmount_path(mountpoint)
+    try:
+        for name in os.listdir(PHONE_MOUNTS_DIR):
+            path = os.path.join(PHONE_MOUNTS_DIR, name)
+            if os.path.isdir(path) and not _is_mounted(path) and not os.listdir(path):
+                os.rmdir(path)
+    except OSError:
+        pass
+    return mounts
+
+
+def cmd_phone_mount(args):
+    """Ensure a phone's storage is mounted (for Folio and scripts); JSON out."""
+    devices = phone_devices()
+    device_id = choose_device(args.device, devices)
+    if device_id is None and not args.device and len(devices) == 1:
+        device_id = devices[0]["id"]
+    if device_id is None:
+        print(json.dumps({"error": "Unknown phone. Pass --device <id or name>."}))
+        return 1
+    ok, detail = phone_mount_ensure(device_id)
+    if not ok:
+        print(json.dumps({"error": detail}))
+        return 1
+    print(json.dumps({"path": detail, "device": device_id}))
+    return 0
+
+
 def cmd_files(args):
     """Open the window that browses a phone's files and copies them here."""
     devices = phone_devices()
@@ -6080,6 +6236,9 @@ def main(argv):
     files_parser = sub.add_parser("files")
     files_parser.add_argument("--device", default="",
                               help="phone id or name; asked when several are paired")
+    mount_parser = sub.add_parser("phone-mount")
+    mount_parser.add_argument("--device", default="",
+                              help="phone id or name whose storage should be mounted")
     live_allow = sub.add_parser("live-allow")
     live_allow.add_argument("--device", default="",
                             help="phone id or name whose live view is allowed")
@@ -6107,6 +6266,8 @@ def main(argv):
         return cmd_ring(args)
     if args.cmd == "files":
         return cmd_files(args)
+    if args.cmd == "phone-mount":
+        return cmd_phone_mount(args)
     if args.cmd in ("live-allow", "live-deny"):
         args.allow = args.cmd == "live-allow"
         return cmd_live(args)
