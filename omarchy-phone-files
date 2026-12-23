@@ -593,26 +593,31 @@ class PhoneFilesWindow(Gtk.ApplicationWindow):
                 # The phone sent the whole file again; start over.
                 discard_part()
                 offset = 0
-            # Hard ceiling for the whole file, including what is already in
-            # the part file: the promised size and the free space left after
-            # the reserve.
-            budget = free_bytes(target.parent) - RESERVE_BYTES
-            if budget < 0:
-                budget = 0
-            ceiling = start + budget
-            if total is not None:
-                ceiling = min(ceiling, total)
-            written = offset
             paused_midway = False
             try:
+                # Settle the local write position first: resume only into a
+                # partial that already holds `start` bytes (or more); any other
+                # reply, such as an unexpected offset, starts the file at zero.
                 if start > 0 and part.exists() and part.stat().st_size >= start:
                     handle = open(part, "r+b")
-                    handle.seek(start)
-                    handle.truncate(start)
-                    written = start
+                    local_start = start
                 else:
                     handle = open(part, "wb")
-                    written = 0
+                    local_start = 0
+                handle.seek(local_start)
+                handle.truncate(local_start)
+                handle.flush()
+                # Hard ceiling for the whole file, measured at the actual local
+                # write position and the free space left after the reserve:
+                # the bytes already kept plus what still fits on the disk,
+                # and never more than the size the listing promised.
+                budget = free_bytes(target.parent) - RESERVE_BYTES
+                if budget < 0:
+                    budget = 0
+                ceiling = local_start + budget
+                if total is not None:
+                    ceiling = min(ceiling, total)
+                written = local_start
                 try:
                     while True:
                         if self.paused.is_set():

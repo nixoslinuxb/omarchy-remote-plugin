@@ -387,12 +387,16 @@ class PhoneClient:
             if limit is not None and start > limit:
                 mode = "wb"
                 start = 0
-            disk_cap = start + max(0, free_bytes(target.parent) - RESERVE_BYTES)
             size_cap = limit if limit is not None else (
                 start + expected if expected is not None else None)
             with open(part, mode) as handle:
                 handle.seek(start)
                 handle.truncate(start)
+                handle.flush()
+                # Measured at the actual local write position after settling
+                # the partial, so a phone that sends an unexpected Range start
+                # cannot raise the ceiling above the real free-space budget.
+                disk_cap = start + max(0, free_bytes(target.parent) - RESERVE_BYTES)
                 written = start
                 while True:
                     chunk = response.read(65536)
