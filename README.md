@@ -196,20 +196,25 @@ the paired connection — no adb, no scrcpy.
   screen by itself: live **FPS**, **CPU / GPU / RAM / disk** usage with
   temperatures (hwmon + `nvidia-smi`), and the computer's volume slider whose
   icons mute on long-press. `GET /api/state` exposes the running game and
-  `GET /api/game` the live stats. FPS is read from **MangoHud**'s CSV log: when
-  MangoHud is present (system package or a per-user install in
-  `~/.local/share/MangoHud` with its Vulkan implicit layer in
-  `~/.local/share/vulkan/implicit_layer.d`), the service writes a marked env
-  block to `~/.config/hypr/autostart.lua` and `~/.config/environment.d/`,
-  exports `MANGOHUD=1` to the running session (`systemctl --user
-  set-environment`) and keeps the HUD invisible (`alpha=0`, no background, no
-  outline) while its logger records frames in
-  `~/.local/state/omarchy-remote/mangohud` (the state directory under `$HOME`,
-  which is visible inside Steam Linux Runtime / umu containers too). Vulkan
-  games (including every Steam/Proton title) then need no launch option;
-  OpenGL-only games can be started with the `mangohud` wrapper (`mangohud
-  %command%` in Steam, "Enable MangoHud" in Heroic — its `--dlsym` flag is
-  accepted by the per-user wrapper). Without MangoHud the FPS card shows `—`.
+  `GET /api/game` the live stats. FPS is read from **rusthud**'s shared frame
+  ring (`fps-<pid>.bin` under `$XDG_RUNTIME_DIR/rusthud`, or
+  `~/.cache/rusthud` for games in containers that do not share `/run/user` like
+  Steam Linux Runtime / umu). rusthud is a small Rust game overlay: its Vulkan
+  implicit layer (`~/.local/share/rusthud/libvulkan_rusthud.so`, manifest
+  `rusthud.x86_64.json` / `rusthud.x86.json` for 32-bit, also
+  `/usr/share/vulkan/implicit_layer.d`) and OpenGL shim
+  (`librusthud_gl.so`, loaded by `rusthud run` or `LD_PRELOAD`) count presents
+  in the game's own process. When rusthud is installed, the service writes a
+  marked env block to `~/.config/hypr/autostart.lua` and
+  `~/.config/environment.d/90-omarchy-remote-fps.conf`, exports `RUSTHUD=1` to
+  the running session (`systemctl --user set-environment`) and removes the
+  hidden MangoHud logger an earlier version of this plugin installed (a system
+  MangoHud package is left alone). Vulkan games (including every Steam/Proton
+  title) then need no launch option; OpenGL-only games are started with
+  `rusthud run -- %command%` (or `RUSTHUD=1 LD_PRELOAD=~/.local/share/rusthud/librusthud_gl.so`).
+  Only the frame ring of the game window's own process tree is read, so a
+  browser or video player cannot be reported as the game. Without rusthud the
+  FPS card shows `—`.
 - **Lock and presentation**: the phone's **present** button (the screen icon in
   the action row) opens a page with **Lock computer** (locks this session the
   way Omarchy does: `omarchy-system-lock`, falling back to `loginctl
@@ -352,9 +357,21 @@ menu so you pick there.
   sudo ufw delete allow from 192.168.1.0/24 to any port 8765 proto tcp
   ```
 
-  The plugin never edits your shell, Hyprland, or Omarchy configuration. The
-  only files it creates are the runtime directory under `$XDG_RUNTIME_DIR` (tmpfs,
-  removed at logout), the outbox under `$XDG_STATE_HOME`, and uploaded files in
+  Game FPS setup can be removed by hand as well: delete the marked
+  `-- >>> omarchy-remote fps` block in `~/.config/hypr/autostart.lua`, remove
+  `~/.config/environment.d/90-omarchy-remote-fps.conf`, run
+  `systemctl --user unset-environment RUSTHUD` (and `systemctl --user
+  daemon-reload`), and remove the rusthud files if you do not want it any more
+  (`~/.local/share/rusthud`, `~/.local/share/vulkan/implicit_layer.d/rusthud.*.json`,
+  `~/.local/bin/rusthud`). The plugin also removes the hidden MangoHud wrapper,
+  layer manifest and `~/.local/state/omarchy-remote/mangohud` logs that an
+  earlier version installed; it never removes a system MangoHud package.
+
+  The plugin never edits your shell or Omarchy configuration. Apart from the
+  marked env block and env file above, the files it creates are the runtime
+  directory under `$XDG_RUNTIME_DIR` (tmpfs, removed at logout), the state
+  directory under `$XDG_STATE_HOME` (outbox, mirror address, TLS identity), the
+  FUSE mount directory under `~/Phones`, and uploaded files in
   `~/Documents/omarchy-remote/`.
 
 ## Security and permissions

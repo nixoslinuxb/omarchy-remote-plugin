@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import signal
+import struct
 import socket
 import ssl
 import subprocess
@@ -3573,19 +3574,21 @@ GAME_EXCLUDED = (
     "discord", "slack", "telegram", "whatsapp", "signal",
     "ai.opencode.desktop", "opencode",
 )
-# MangoHud writes its CSV log here, not under RUNTIME: Steam Linux Runtime /
-# umu (Heroic, Steam Proton) runs the game in a container that does not share
-# /run/user/<uid>/omarchy-remote, so a log folder in the runtime directory is
-# silently unwritable for Wine games and their FPS never appeared. The state
-# directory under $HOME is visible inside those containers.
-MANGOHUD_DIR = os.path.join(STATE_DIR, "mangohud")
-# MangoHud only starts its logger from the render path, so a hidden display is
-# requested with zero alpha instead of no_display: the HUD draws nothing, but
-# frames are still counted and written to the CSV log.
-MANGOHUD_ENV = ("fps=1,frametime=0,autostart_log=1,log_interval=500,"
-                "alpha=0.0,background_alpha=0.0,text_outline=0,"
-                "output_folder=" + MANGOHUD_DIR)
-GAME = {"active": False, "class": "", "title": "", "address": "", "since": 0}
+# rusthud (a Rust game overlay) counts frames in the game's own process: its
+# Vulkan layer and OpenGL shim write present timestamps into a small shared
+# ring per process. The service reads the newest frames from that ring for the
+# running game instead of reading a MangoHud CSV log. Rings live under
+# $XDG_RUNTIME_DIR/rusthud, with a $HOME/.cache/rusthud fallback for games in
+# containers that do not share /run/user (Steam Linux Runtime, umu).
+RUSTHUD_MAGIC = 0x5255535448554431   # "RUSTHUD1"
+RUSTHUD_VERSION = 1
+RUSTHUD_HEADER_SIZE = 64
+RUSTHUD_SYNC_OFFSET = 64
+RUSTHUD_RING_OFFSET = 128
+RUSTHUD_MAX_CAPACITY = 1 << 20
+MANGOHUD_DIR = os.path.join(STATE_DIR, "mangohud")   # old logs, cleaned up
+GAME = {"active": False, "class": "", "title": "", "address": "", "pid": 0,
+        "since": 0}
 
 
 def _is_excluded_class(cls):
@@ -3685,13 +3688,18 @@ class GameWatcher:
             if client is None:
                 was = GAME["active"]
                 GAME.update({"active": False, "class": "", "title": "",
-                             "address": "", "since": 0})
+                             "address": "", "pid": 0, "since": 0})
                 return was, False
             started = GAME.get("since") or now
+            try:
+                pid = int(client.get("pid") or 0)
+            except (TypeError, ValueError):
+                pid = 0
             GAME.update({"active": True,
                          "class": str(client.get("class") or ""),
                          "title": str(client.get("title") or ""),
                          "address": str(client.get("address") or ""),
+                         "pid": pid,
                          "since": started})
             return True, True
 
@@ -4333,154 +4341,233 @@ class Stats:
 STATS = Stats()
 
 
-def mangohud_available():
+def rusthud_binary():
+    """Path of the rusthud CLI/layer install, or "" when not installed."""
     home = os.path.expanduser("~")
     data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-    return bool(
-        shutil.which("mangohud")
-        or os.path.isfile(os.path.join(home, ".local", "bin", "mangohud"))
-        or os.path.isfile(os.path.join(data, "MangoHud", "lib64", "libMangoHud.so"))
-        or os.path.isfile(os.path.join(data, "vulkan", "implicit_layer.d",
-                                       "MangoHud.x86_64.json"))
-        or os.path.isfile("/usr/share/vulkan/implicit_layer.d/MangoHud.json")
-        or os.path.isfile("/usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json")
-        or os.path.isfile("/usr/lib/libMangoHud.so")
-        or os.path.isfile("/usr/lib/mangohud/lib64/libMangoHud.so")
-        or os.path.isfile("/usr/lib/mangohud/libMangoHud.so"))
+    manifests = (
+        os.path.join(data, "vulkan/implicit_layer.d/rusthud.x86_64.json"),
+        "/usr/share/vulkan/implicit_layer.d/rusthud.x86_64.json",
+    )
+    if any(os.path.isfile(path) for path in manifests):
+        return shutil.which("rusthud") or os.path.join(home, ".local/bin/rusthud")
+    return ""
 
 
-# MangoHud names its CSV after the hooked process. When MANGOHUD=1 is in the
-# session environment, non-game apps that use Vulkan or run through the
-# wrapper can log too; they must not win over the running game's own log.
-MANGOHUD_NON_GAME = (
-    "mpv", "vlc", "celluloid", "totem", "haruna", "helium", "chromium",
-    "chrome", "brave", "vivaldi", "edge", "opera", "firefox", "zen",
-    "librewolf", "waterfox", "floorp", "steam", "steamwebhelper", "heroic",
-    "lutron", "lutris", "bottles", "python", "gpu-screen", "ffmpeg", "obs",
-    "kitty", "alacritty", "foot", "wezterm", "ghostty", "konsole", "code",
-    "zed", "discord", "slack", "telegram", "signal", "obsidian",
-)
+def rusthud_available():
+    """True when rusthud's Vulkan layer is installed on this computer."""
+    return bool(rusthud_binary())
 
 
-def mangohud_log_fps(game_class="", game_title=""):
-    """FPS from the MangoHud CSV log of the running game."""
+def rusthud_ring_dirs():
+    dirs = []
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        dirs.append(os.path.join(runtime, "rusthud"))
+    dirs.append(os.path.join(os.path.expanduser("~"), ".cache", "rusthud"))
+    return dirs
+
+
+def _process_parent(pid):
     try:
-        entries = [(os.path.join(MANGOHUD_DIR, name), name)
-                   for name in os.listdir(MANGOHUD_DIR) if name.endswith(".csv")]
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as handle:
+            text = handle.read()
+        end = text.rfind(")")
+        if end < 0:
+            return 0
+        fields = text[end + 1:].split()
+        return int(fields[1])
+    except (OSError, ValueError, IndexError):
+        return 0
+
+
+def _descendant_pids(root):
+    """`root` and every process below it (its process tree)."""
+    if not root:
+        return set()
+    children = {}
+    try:
+        names = os.listdir("/proc")
     except OSError:
+        return {root}
+    for name in names:
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        parent = _process_parent(pid)
+        if parent:
+            children.setdefault(parent, []).append(pid)
+    tree = {root}
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, ()):
+            if child not in tree:
+                tree.add(child)
+                stack.append(child)
+    return tree
+
+
+def _read_rusthud_ring(path):
+    """Frames and pid from one rusthud ring file, or None when unusable."""
+    try:
+        st = os.stat(path)
+        if st.st_size < RUSTHUD_RING_OFFSET + 8 * 8:
+            return None
+        with open(path, "rb") as handle:
+            header = handle.read(RUSTHUD_RING_OFFSET)
+            if len(header) < RUSTHUD_RING_OFFSET:
+                return None
+            magic, version, header_size, pid, capacity, _created = struct.unpack_from(
+                "<QIIIIQ", header, 0)
+            if magic != RUSTHUD_MAGIC or version != RUSTHUD_VERSION:
+                return None
+            if header_size != RUSTHUD_HEADER_SIZE:
+                return None
+            if not (8 <= capacity <= RUSTHUD_MAX_CAPACITY) or capacity & (capacity - 1):
+                return None
+            if st.st_size < RUSTHUD_RING_OFFSET + capacity * 8:
+                return None
+            seq, head, _presents = struct.unpack_from("<QQQ", header, RUSTHUD_SYNC_OFFSET)
+            handle.seek(RUSTHUD_RING_OFFSET)
+            ring = handle.read(capacity * 8)
+        if len(ring) < capacity * 8:
+            return None
+        available = min(head, capacity)
+        if available < 2:
+            return None
+        first = (head - available) & 0xFFFFFFFFFFFFFFFF
+        frames = []
+        for index in range(available):
+            slot = (first + index) & (capacity - 1)
+            value = struct.unpack_from("<Q", ring, slot * 8)[0]
+            if value:
+                frames.append(value)
+        if len(frames) < 2:
+            return None
+        return {"pid": pid, "frames": frames, "mtime": st.st_mtime,
+                "newest": frames[-1], "available": available}
+    except (OSError, ValueError, struct.error):
         return None
-    live = []
-    now = time.time()
-    for path, name in entries:
+
+
+def rusthud_fps(game_pid=0, window_secs=1.0):
+    """FPS of the running game from rusthud's frame ring.
+
+    Only rings of the game window's own process tree are used when the pid is
+    known, so a browser or video player started with the session environment
+    cannot be reported as the game's frame rate.
+    """
+    allowed = _descendant_pids(int(game_pid or 0)) if game_pid else None
+    now_ns = time.monotonic_ns()
+    best = None
+    for directory in rusthud_ring_dirs():
         try:
-            if now - os.path.getmtime(path) <= 4.0:
-                live.append((path, name))
+            names = os.listdir(directory)
         except OSError:
             continue
-    if not live:
-        return None
-
-    def base(name):
-        return name.rsplit("_", 2)[0].lower()
-
-    def is_non_game(name):
-        stem = base(name)
-        return any(stem == term or stem.startswith(term) for term in MANGOHUD_NON_GAME)
-
-    def matches_game(name):
-        stem = base(name)
-        title = (game_title or "").lower()
-        cls = (game_class or "").lower()
-        if "wine" in stem or stem.endswith(".exe"):
-            return True
-        for text in (title, cls):
-            if not text:
+        for name in names:
+            if not (name.startswith("fps-") and name.endswith(".bin")):
                 continue
-            words = [w for w in text.replace("-", " ").split() if len(w) >= 4]
-            if stem in text or any(w in stem for w in words[:4]):
-                return True
-        return False
-
-    candidates = [item for item in live if not is_non_game(item[1])]
-    matching = [item for item in candidates if matches_game(item[1])]
-    if game_class or game_title:
-        # A game is running: never report another app's log as its FPS.
-        pool = matching or candidates
-    else:
-        pool = matching or candidates or live
-    if not pool:
-        return None
-    newest = max(pool, key=lambda item: os.path.getmtime(item[0]))
-    try:
-        with open(newest[0], "rb") as handle:
-            handle.seek(0, os.SEEK_END)
-            size = handle.tell()
-            handle.seek(max(0, size - 4096))
-            tail = handle.read().decode("utf-8", "replace")
-    except OSError:
-        return None
-    for line in reversed(tail.splitlines()):
-        parts = line.split(",")
-        if len(parts) >= 2:
-            try:
-                value = float(parts[0])
-            except ValueError:
+            path = os.path.join(directory, name)
+            # The ring is memory-mapped, so its file mtime rarely moves; the
+            # newest frame timestamp is the freshness evidence.
+            ring = _read_rusthud_ring(path)
+            if ring is None:
                 continue
-            if 0.0 <= value <= 1000.0:
-                return round(value, 1)
-    return None
+            if allowed is not None and ring["pid"] not in allowed:
+                continue
+            # A stale ring (game paused or stopped recording) is not "now".
+            if now_ns - ring["newest"] > 2_000_000_000:
+                continue
+            if best is None or ring["newest"] > best["newest"]:
+                best = ring
+    if best is None:
+        return None
+    frames = best["frames"]
+    newest = frames[-1]
+    window_ns = int(window_secs * 1e9)
+    start = newest - window_ns
+    window = [ts for ts in frames if ts >= start]
+    if len(window) < 2:
+        return None
+    span = newest - window[0]
+    if span <= 0:
+        return None
+    fps = (len(window) - 1) / (span / 1e9)
+    if not (0.0 <= fps <= 2000.0):
+        return None
+    return round(fps, 1)
 
 
-def ensure_mangohud_setup():
-    """Quietly make MangoHud log FPS to this service when it is installed.
+def ensure_rusthud_setup():
+    """Make games record frames for this service when rusthud is installed.
 
-    The overlay itself stays hidden (no_display); only the CSV log is used.
-    Writes a marked block into ~/.config/hypr/autostart.lua and an env file for
-    future sessions, so games launched from Steam/Heroic or a terminal inherit
-    MANGOHUD=1. Does nothing when MangoHud is not installed.
+    Sets RUSTHUD=1 for the running session (systemd user manager), for future
+    sessions (environment.d) and for Hyprland (a marked block in autostart.lua)
+    so Vulkan apps pick up the implicit layer and OpenGL apps started with
+    `rusthud %command%` work too. Also removes the hidden MangoHud logger this
+    service used to install, so the two overlays never load together.
     """
-    if not mangohud_available():
-        return False
-    try:
-        os.makedirs(MANGOHUD_DIR, mode=0o700, exist_ok=True)
-    except OSError:
-        return False
-    # Keep the log folder small: remove files older than a day.
-    try:
-        cutoff = time.time() - 86400
-        for name in os.listdir(MANGOHUD_DIR):
-            path = os.path.join(MANGOHUD_DIR, name)
-            if os.path.isfile(path) and os.path.getmtime(path) < cutoff:
-                os.unlink(path)
-    except OSError:
-        pass
-    config = f'MANGOHUD=1\nMANGOHUD_CONFIG="{MANGOHUD_ENV}"\n'
-    env_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config")),
+    installed = rusthud_available()
+    env_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME",
+                                          os.path.expanduser("~/.config")),
                            "environment.d")
-    try:
-        os.makedirs(env_dir, exist_ok=True)
-        with open(os.path.join(env_dir, "90-omarchy-remote-fps.conf"), "w",
-                  encoding="utf-8") as handle:
-            handle.write(config)
-    except OSError:
-        pass
-    # Apps launched through systemd/uwsm (Steam from the launcher) read the
-    # user manager environment, not Hyprland's: set it for the running session
-    # too so no relogin is needed.
-    if shutil.which("systemctl"):
-        try:
-            subprocess.run(
-                ["systemctl", "--user", "set-environment",
-                 "MANGOHUD=1", "MANGOHUD_CONFIG=" + MANGOHUD_ENV],
-                capture_output=True, timeout=5)
-        except (OSError, subprocess.SubprocessError):
-            pass
+    env_file = os.path.join(env_dir, "90-omarchy-remote-fps.conf")
     autostart = os.path.join(os.path.expanduser("~/.config"), "hypr", "autostart.lua")
     begin, end = "-- >>> omarchy-remote fps", "-- <<< omarchy-remote fps"
-    block = (f'{begin}\n'
-             f'hl.env("MANGOHUD", "1")\n'
-             f'hl.env("MANGOHUD_CONFIG", "{MANGOHUD_ENV}")\n'
-             f'{end}')
+    home = os.path.expanduser("~")
+    data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
+    if not installed:
+        # No rusthud: take back our own markers so a removed rusthud does not
+        # leave a stale variable behind (a user's own RUSTHUD setting elsewhere
+        # is not touched).
+        try:
+            with open(env_file, encoding="utf-8") as handle:
+                if handle.read().strip() == "RUSTHUD=1":
+                    os.unlink(env_file)
+        except OSError:
+            pass
+        try:
+            if os.path.isfile(autostart):
+                with open(autostart, encoding="utf-8") as handle:
+                    text = handle.read()
+                if begin in text and end in text:
+                    before = text[:text.index(begin)]
+                    after = text[text.index(end) + len(end):]
+                    with open(autostart, "w", encoding="utf-8") as handle:
+                        handle.write(before.rstrip("\n") + "\n" + after.lstrip("\n"))
+        except OSError:
+            pass
+        if shutil.which("systemctl"):
+            try:
+                subprocess.run(["systemctl", "--user", "unset-environment", "RUSTHUD"],
+                               capture_output=True, timeout=5)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        return False
+    # 1. Environment for future and current sessions.
+    try:
+        os.makedirs(env_dir, exist_ok=True)
+        with open(env_file, "w", encoding="utf-8") as handle:
+            handle.write("RUSTHUD=1\n")
+    except OSError:
+        pass
+    if shutil.which("systemctl"):
+        try:
+            subprocess.run(["systemctl", "--user", "set-environment", "RUSTHUD=1"],
+                           capture_output=True, timeout=5)
+            subprocess.run(["systemctl", "--user", "unset-environment",
+                            "MANGOHUD", "MANGOHUD_CONFIG"],
+                           capture_output=True, timeout=5)
+            # The user manager only forgets a variable it imported from the
+            # old environment.d file after a reload.
+            subprocess.run(["systemctl", "--user", "daemon-reload"],
+                           capture_output=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    # 2. Hyprland environment (marked block; replaces the old MangoHud block).
+    block = f'{begin}\nhl.env("RUSTHUD", "1")\n{end}'
     try:
         if os.path.isfile(autostart):
             with open(autostart, encoding="utf-8") as handle:
@@ -4489,14 +4576,49 @@ def ensure_mangohud_setup():
                 before = text[:text.index(begin)]
                 after = text[text.index(end) + len(end):]
                 updated = before + block + after
-            elif "MANGOHUD" in text:
-                # The user configured MangoHud themselves; leave it alone.
+            elif "RUSTHUD" in text:
                 updated = text
             else:
                 updated = text.rstrip("\n") + "\n\n" + block + "\n"
             if updated != text:
                 with open(autostart, "w", encoding="utf-8") as handle:
                     handle.write(updated)
+    except OSError:
+        pass
+    # 3. Remove the per-user hidden MangoHud this service installed earlier
+    #    (a system MangoHud package, if present, is left untouched).
+    system_mangohud = any(os.path.isfile(path) for path in (
+        "/usr/lib/libMangoHud.so", "/usr/lib/mangohud/lib64/libMangoHud.so",
+        "/usr/share/vulkan/implicit_layer.d/MangoHud.json",
+        "/usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json"))
+    if not system_mangohud:
+        wrapper = os.path.join(home, ".local", "bin", "mangohud")
+        try:
+            with open(wrapper, encoding="utf-8", errors="replace") as handle:
+                if "Per-user MangoHud wrapper" in handle.read():
+                    os.unlink(wrapper)
+        except OSError:
+            pass
+        layer_dir = os.path.join(data, "vulkan", "implicit_layer.d")
+        for name in ("MangoHud.x86_64.json", "MangoHud.x86.json"):
+            manifest = os.path.join(layer_dir, name)
+            try:
+                with open(manifest, encoding="utf-8") as handle:
+                    if os.path.join(home, ".local", "share", "MangoHud") in handle.read():
+                        os.unlink(manifest)
+            except OSError:
+                pass
+        try:
+            shutil.rmtree(os.path.join(data, "MangoHud"), ignore_errors=True)
+        except OSError:
+            pass
+        try:
+            shutil.rmtree(MANGOHUD_DIR, ignore_errors=True)
+        except OSError:
+            pass
+    try:
+        if os.path.isdir(MANGOHUD_DIR):
+            shutil.rmtree(MANGOHUD_DIR, ignore_errors=True)
     except OSError:
         pass
     return True
@@ -4783,10 +4905,9 @@ class Handler(BaseHTTPRequestHandler):
             data = STATS.snapshot()
             game_state = GAME_WATCHER.state()
             data["game"] = game_state
-            fps = mangohud_log_fps(game_state.get("class", ""),
-                                   game_state.get("title", ""))
+            fps = rusthud_fps(game_state.get("pid") or 0)
             data["fps"] = fps
-            data["fpsReady"] = bool(mangohud_available())
+            data["fpsReady"] = bool(rusthud_available())
             data["clipReady"] = clip_available()
             data["clipSeconds"] = CLIP_SECONDS
             if game_state.get("active"):
@@ -6266,7 +6387,7 @@ def serve(bind, port):
     threading.Thread(target=game_watcher, daemon=True).start()
     threading.Thread(target=desktop_notify_loop, daemon=True).start()
     threading.Thread(target=present_pointer_loop, daemon=True).start()
-    run_capture_quiet(ensure_mangohud_setup)
+    run_capture_quiet(ensure_rusthud_setup)
 
     try:
         httpd.serve_forever()
