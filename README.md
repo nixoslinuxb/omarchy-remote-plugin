@@ -239,9 +239,10 @@ the paired connection — no adb, no scrcpy.
   captures this computer's screen with `grim` (whole desktop, falling back to
   `gpu-screen-recorder`'s monitor screenshot), saves it to
   `~/Pictures/Screenshots/Screenshot_YYYY-MM-DD_HH-MM-SS.png`
-  (`$XDG_PICTURES_DIR` respected), and queues the same PNG for the phone that
-  asked, so it arrives in `Downloads/OmarchyRemote/` with the usual "File
-  received" notification. The phone shows "Screenshot saved: …" in its notice
+  (`$XDG_PICTURES_DIR` respected; the folder is 0700 and the PNG 0600,
+  owner-only, because it is a picture of the whole desktop), and queues the
+  same PNG for the phone that asked, so it arrives in `Downloads/OmarchyRemote/`
+  with the usual "File received" notification. The phone shows "Screenshot saved: …" in its notice
   bar (the game second screen shows it at the bottom).
 - **Resumable transfers**: a file queued for a phone downloads into a hidden
   pending entry in `Downloads/OmarchyRemote/` and resumes from the byte it

@@ -4053,10 +4053,16 @@ def take_screenshot():
 
     Returns (path, error). grim captures every output as one PNG; when grim
     is missing, gpu-screen-recorder takes the screenshot of the first monitor.
+
+    Screenshots stay owner-only (0600): the folder may sit under a traversable
+    home directory, and a picture of the whole desktop is not for other local
+    users. The temporary file is created 0600 by mkstemp, its descriptor is
+    closed at once (the capture writes the file by path), and every failure
+    path removes it.
     """
     directory = SCREENSHOT_DIR
     try:
-        os.makedirs(directory, mode=0o755, exist_ok=True)
+        os.makedirs(directory, mode=0o700, exist_ok=True)
     except OSError as error:
         return None, f"Cannot create the screenshot folder: {error}"
     with SCREENSHOT_LOCK:
@@ -4069,40 +4075,47 @@ def take_screenshot():
             if not os.path.exists(target):
                 break
             counter += 1
-        temporary = tempfile.mkstemp(prefix=".screenshot-", suffix=".png",
-                                     dir=directory)[1]
-        captured = False
-        grim = shutil.which("grim")
-        if grim:
-            try:
-                result = subprocess.run([grim, "-t", "png", temporary],
-                                        capture_output=True, timeout=10)
-                captured = (result.returncode == 0 and os.path.isfile(temporary)
-                            and os.path.getsize(temporary) > 0)
-            except (OSError, subprocess.SubprocessError):
-                captured = False
-        if not captured:
-            gsr = shutil.which("gpu-screen-recorder")
-            if gsr:
+        fd, temporary = tempfile.mkstemp(prefix=".screenshot-", suffix=".png",
+                                         dir=directory)
+        os.close(fd)
+        try:
+            captured = False
+            grim = shutil.which("grim")
+            if grim:
                 try:
-                    result = subprocess.run(
-                        [gsr, "-w", "screen", "-o", temporary],
-                        capture_output=True, timeout=10)
+                    result = subprocess.run([grim, "-t", "png", temporary],
+                                            capture_output=True, timeout=10)
                     captured = (result.returncode == 0 and os.path.isfile(temporary)
                                 and os.path.getsize(temporary) > 0)
                 except (OSError, subprocess.SubprocessError):
                     captured = False
-        if not captured:
-            try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            if not grim and not shutil.which("gpu-screen-recorder"):
-                return None, "grim or gpu-screen-recorder is required for screenshots"
-            return None, "Could not capture the screen"
-        os.chmod(temporary, 0o644)
-        os.replace(temporary, target)
-    return target, None
+            if not captured:
+                gsr = shutil.which("gpu-screen-recorder")
+                if gsr:
+                    try:
+                        result = subprocess.run(
+                            [gsr, "-w", "screen", "-o", temporary],
+                            capture_output=True, timeout=10)
+                        captured = (result.returncode == 0 and os.path.isfile(temporary)
+                                    and os.path.getsize(temporary) > 0)
+                    except (OSError, subprocess.SubprocessError):
+                        captured = False
+            if not captured:
+                if not grim and not shutil.which("gpu-screen-recorder"):
+                    return None, "grim or gpu-screen-recorder is required for screenshots"
+                return None, "Could not capture the screen"
+            # Owner-only, also when the capture tool created a fresh file with
+            # its own mode.
+            os.chmod(temporary, 0o600)
+            os.replace(temporary, target)
+            temporary = None
+            return target, None
+        finally:
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
 
 
 GAME_HISTORY_LOCK = threading.Lock()
