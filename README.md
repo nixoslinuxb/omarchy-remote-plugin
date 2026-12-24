@@ -234,6 +234,15 @@ the paired connection — no adb, no scrcpy.
   `~/Videos/Game Clips/` (`POST /api/game/clip`). The FPS card also draws a
   rolling ~90-second FPS graph from the samples returned by `GET /api/game`
   (`history`). The clip starts with the game and stops when it ends.
+- **Screenshots from the phone**: the phone's screenshot button (on the remote
+  page and on the game second screen) calls `POST /api/screenshot`: the service
+  captures this computer's screen with `grim` (whole desktop, falling back to
+  `gpu-screen-recorder`'s monitor screenshot), saves it to
+  `~/Pictures/Screenshots/Screenshot_YYYY-MM-DD_HH-MM-SS.png`
+  (`$XDG_PICTURES_DIR` respected), and queues the same PNG for the phone that
+  asked, so it arrives in `Downloads/OmarchyRemote/` with the usual "File
+  received" notification. The phone shows "Screenshot saved: …" in its notice
+  bar (the game second screen shows it at the bottom).
 - **Resumable transfers**: a file queued for a phone downloads into a hidden
   pending entry in `Downloads/OmarchyRemote/` and resumes from the byte it
   reached (`Range: bytes=<offset>-` on `/api/outbox`) after a dropped
