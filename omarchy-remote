@@ -1942,6 +1942,538 @@ def set_volume(action, value=None):
 
 
 # --------------------------------------------------------------------------
+# bar widgets on the phone
+# --------------------------------------------------------------------------
+#
+# The phone shows the widgets sitting on this computer's bar (shell.json) as
+# native, animated pages: GET /api/bar lists them in bar order with a short
+# live summary, GET /api/bar/<id> returns the detail data and
+# POST /api/bar/<id>/action runs the few actions that make sense from a phone
+# (switch workspace, change volume). Only the widgets understood here are
+# listed; unknown or unsupported ones are simply left out.
+
+BAR_SUPPORTED = {
+    "yhcramo.weather": ("Weather", "cloud-sun"),
+    "yhcramo.system-stats": ("System", "cpu"),
+    "omarchy.elsewhen": ("World clocks", "globe"),
+    "omarchy.clock": ("Clock", "clock"),
+    "omarchy.workspaces": ("Workspaces", "grid"),
+    "omarchy.audio": ("Audio", "volume-up"),
+    "omarchy.network": ("Network", "wifi"),
+    "omarchy.bluetooth": ("Bluetooth", "bluetooth"),
+    "omarchy.power": ("Power", "battery"),
+    "omarchy.monitor": ("Monitors", "monitor"),
+    "omarchy.keyboard-layout": ("Keyboard layout", "keyboard"),
+    "omarchy.system-update": ("Updates", "download"),
+}
+
+WMO_TEXT = {
+    0: "Clear sky", 1: "Mainly clear", 2: "Partly cloudy", 3: "Overcast",
+    45: "Fog", 48: "Rime fog", 51: "Light drizzle", 53: "Drizzle", 55: "Dense drizzle",
+    56: "Freezing drizzle", 57: "Freezing drizzle", 61: "Light rain", 63: "Rain",
+    65: "Heavy rain", 66: "Freezing rain", 67: "Freezing rain", 71: "Light snow",
+    73: "Snow", 75: "Heavy snow", 77: "Snow grains", 80: "Light showers",
+    81: "Showers", 82: "Violent showers", 85: "Snow showers", 86: "Snow showers",
+    95: "Thunderstorm", 96: "Thunderstorm", 99: "Thunderstorm",
+}
+
+WEATHER_LOCK = threading.Lock()
+WEATHER_CACHE = {"at": 0.0, "data": None}
+WEATHER_TTL = 300.0
+UPDATE_CACHE = {"at": 0.0, "available": False}
+
+
+def shell_layout():
+    """The bar layout from ~/.config/omarchy/shell.json, in bar order, as a
+    list of (id, settings) pairs. Empty when the file is missing."""
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME",
+                                       os.path.expanduser("~/.config")),
+                        "omarchy", "shell.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+    except (OSError, ValueError):
+        return []
+    bar = ((config or {}).get("bar") or {}).get("layout") or {}
+    ordered = []
+    for side in ("left", "centerBegin", "center", "centerEnd", "right"):
+        for entry in bar.get(side) or []:
+            if isinstance(entry, dict) and entry.get("id"):
+                ordered.append((str(entry["id"]), entry))
+    return ordered
+
+
+def _bar_settings(item_id):
+    for entry_id, settings in shell_layout():
+        if entry_id == item_id:
+            return settings
+    return {}
+
+
+def _run_command(command, timeout=3):
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+        return result.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _hypr_env():
+    """Hyprland's signature even when the service did not inherit it."""
+    if os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+    hypr = os.path.join(runtime, "hypr")
+    try:
+        candidates = [os.path.join(hypr, name) for name in os.listdir(hypr)
+                      if os.path.isdir(os.path.join(hypr, name))]
+        if candidates:
+            signature = os.path.basename(max(candidates, key=os.path.getmtime))
+            return dict(os.environ, HYPRLAND_INSTANCE_SIGNATURE=signature,
+                        XDG_RUNTIME_DIR=runtime)
+    except OSError:
+        pass
+    return None
+
+
+def hypr_json(*args):
+    try:
+        out = subprocess.run(["hyprctl", *args], capture_output=True, text=True,
+                             timeout=3, env=_hypr_env()).stdout
+        return json.loads(out or "null")
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def hypr_dispatch(*args):
+    try:
+        return subprocess.run(["hyprctl", "dispatch", *args], capture_output=True,
+                              text=True, timeout=3, env=_hypr_env()).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _weather_location():
+    state = os.environ.get("XDG_STATE_HOME",
+                           os.path.expanduser("~/.local/state"))
+    for path in (os.path.join(state, "omarchy", "settings", "weather.json"),
+                 os.path.join(os.path.expanduser("~/.config"), "omarchy", "weather.json")):
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict):
+            try:
+                lat = float(data.get("latitude"))
+                lon = float(data.get("longitude"))
+            except (TypeError, ValueError):
+                continue
+            name = str(data.get("name") or "").strip() or f"{lat:.2f},{lon:.2f}"
+            return name, lat, lon
+    return "", None, None
+
+
+def bar_weather():
+    """Current conditions, the next 24 hours and 7 days from Open-Meteo."""
+    with WEATHER_LOCK:
+        now = time.time()
+        cached = WEATHER_CACHE["data"]
+        if cached is not None and now - WEATHER_CACHE["at"] < WEATHER_TTL:
+            return cached
+    name, lat, lon = _weather_location()
+    if lat is None or lon is None:
+        return {"where": "", "error": "No weather location set on the computer"}
+    url = (
+        "https://api.open-meteo.com/v1/forecast"
+        f"?latitude={lat:.4f}&longitude={lon:.4f}"
+        "&current=temperature_2m,apparent_temperature,relative_humidity_2m,"
+        "weather_code,wind_speed_10m"
+        "&hourly=temperature_2m,weather_code,precipitation_probability"
+        "&daily=weather_code,temperature_2m_max,temperature_2m_min"
+        "&timezone=auto&forecast_days=7&wind_speed_unit=kmh"
+    )
+    try:
+        request = urllib.request.Request(url, headers={
+            "User-Agent": "omarchy-shell (+https://github.com/omacom/omarchy)",
+        })
+        with urllib.request.urlopen(request, timeout=6) as response:
+            raw = json.loads(response.read().decode("utf-8"))
+    except Exception as error:  # noqa: BLE001 - network failures are normal
+        if cached is not None:
+            return cached
+        return {"where": name, "error": str(error)[:120]}
+    current = raw.get("current") or {}
+    hourly_raw = raw.get("hourly") or {}
+    daily_raw = raw.get("daily") or {}
+    current_time = str(current.get("time") or "")
+    times = list(hourly_raw.get("time") or [])
+    temps = list(hourly_raw.get("temperature_2m") or [])
+    codes = list(hourly_raw.get("weather_code") or [])
+    precips = list(hourly_raw.get("precipitation_probability") or [])
+    start = 0
+    if current_time in times:
+        start = times.index(current_time)
+    elif current_time[:13] in [t[:13] for t in times]:
+        start = [t[:13] for t in times].index(current_time[:13])
+    hourly = []
+    for index in range(start, min(start + 24, len(times))):
+        hourly.append({
+            "time": times[index],
+            "temp": temps[index] if index < len(temps) else None,
+            "code": codes[index] if index < len(codes) else 0,
+            "precip": precips[index] if index < len(precips) else None,
+        })
+    days = list(daily_raw.get("time") or [])
+    dmax = list(daily_raw.get("temperature_2m_max") or [])
+    dmin = list(daily_raw.get("temperature_2m_min") or [])
+    dcode = list(daily_raw.get("weather_code") or [])
+    daily = []
+    for index, day in enumerate(days[:7]):
+        daily.append({
+            "date": day,
+            "max": dmax[index] if index < len(dmax) else None,
+            "min": dmin[index] if index < len(dmin) else None,
+            "code": dcode[index] if index < len(dcode) else 0,
+        })
+    code = int(current.get("weather_code") or 0)
+    data = {
+        "where": name,
+        "unit": "C",
+        "current": {
+            "temp": current.get("temperature_2m"),
+            "apparent": current.get("apparent_temperature"),
+            "humidity": current.get("relative_humidity_2m"),
+            "wind": current.get("wind_speed_10m"),
+            "code": code,
+            "text": WMO_TEXT.get(code, ""),
+            "time": current_time,
+        },
+        "hourly": hourly,
+        "daily": daily,
+        "updated": int(now),
+    }
+    with WEATHER_LOCK:
+        WEATHER_CACHE["at"] = now
+        WEATHER_CACHE["data"] = data
+    return data
+
+
+def bar_system():
+    snapshot = STATS.snapshot()
+    uptime = None
+    try:
+        with open("/proc/uptime", encoding="utf-8") as handle:
+            uptime = int(float(handle.read().split()[0]))
+    except (OSError, ValueError):
+        pass
+    return {
+        "cpu": {**(snapshot.get("cpu") or {}), "cores": os.cpu_count() or 0},
+        "gpu": snapshot.get("gpu") or {},
+        "ram": snapshot.get("ram") or {},
+        "disk": snapshot.get("disk") or {},
+        "host": os.uname().nodename,
+        "uptime": uptime,
+    }
+
+
+def bar_elsewhen(settings):
+    cities = []
+    for city in settings.get("cities") or []:
+        if isinstance(city, dict) and city.get("name") and city.get("zone"):
+            cities.append({"name": str(city["name"]), "zone": str(city["zone"])})
+    return {"cities": cities, "now": int(time.time()), "units": settings.get("units", "C")}
+
+
+def bar_clock(settings):
+    return {
+        "format": settings.get("format") or "ddd d MMM HH:mm",
+        "formatAlt": settings.get("formatAlt") or "",
+        "now": int(time.time()),
+    }
+
+
+def bar_workspaces():
+    spaces = hypr_json("workspaces", "-j") or []
+    active = hypr_json("activeworkspace", "-j") or {}
+    active_id = active.get("id") if isinstance(active, dict) else None
+    items = []
+    for space in spaces if isinstance(spaces, list) else []:
+        if not isinstance(space, dict) or space.get("id") is None:
+            continue
+        items.append({
+            "id": int(space.get("id")),
+            "name": str(space.get("name") or space.get("id")),
+            "monitor": str(space.get("monitor") or ""),
+            "windows": int(space.get("windows") or 0),
+            "active": space.get("id") == active_id,
+        })
+    items.sort(key=lambda item: item["id"])
+    return {
+        "workspaces": items,
+        "active": int(active_id) if isinstance(active_id, int) else 0,
+        "monitor": str(active.get("monitor") or "") if isinstance(active, dict) else "",
+    }
+
+
+def bar_audio():
+    state = volume_state()
+    inspect = wpctl("inspect", "@DEFAULT_AUDIO_SINK@")
+    match = (re.search(r'node\.description = "([^"]*)"', inspect)
+             or re.search(r'node\.nick = "([^"]*)"', inspect)
+             or re.search(r'node\.name = "([^"]*)"', inspect))
+    state["sink"] = match.group(1) if match else ""
+    return state
+
+
+def bar_network():
+    connections = []
+    out = _run_command(["nmcli", "-t", "-f", "NAME,TYPE,DEVICE", "connection", "show", "--active"])
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) >= 3 and parts[0]:
+            connections.append({"name": parts[0], "type": parts[1], "device": parts[2]})
+    wifi = None
+    device = next((c["device"] for c in connections
+                   if "wireless" in c["type"] or "wifi" in c["type"]), "")
+    if device:
+        wifi_out = _run_command(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY",
+                                 "device", "wifi", "list", "--rescan", "no"])
+        for line in wifi_out.splitlines():
+            fields = line.split(":")
+            if fields and fields[0].strip() == "*":
+                signal = fields[2] if len(fields) > 2 else ""
+                wifi = {
+                    "ssid": fields[1] if len(fields) > 1 else "",
+                    "signal": int(signal) if signal.isdigit() else None,
+                    "security": fields[-1] if len(fields) > 3 else "",
+                }
+                break
+    ip = ""
+    for line in _run_command(["ip", "-4", "-o", "addr", "show", "scope", "global"]).splitlines():
+        bits = line.split()
+        if len(bits) >= 4 and (not device or bits[1] == device):
+            ip = bits[3].split("/")[0]
+            break
+    return {"connections": connections, "wifi": wifi, "ip": ip}
+
+
+def bar_bluetooth():
+    info = _run_command(["bluetoothctl", "show"])
+    alias = re.search(r"Alias:\s*(.+)", info)
+    mac = re.search(r"Controller\s+([0-9A-F:]+)", info)
+    connected = []
+    for line in _run_command(["bluetoothctl", "devices", "Connected"]).splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) == 3 and parts[0] == "Device":
+            connected.append({"mac": parts[1], "name": parts[2]})
+    return {
+        "powered": "Powered: yes" in info,
+        "alias": alias.group(1).strip() if alias else "",
+        "mac": mac.group(1) if mac else "",
+        "connected": connected,
+    }
+
+
+def bar_power():
+    battery = None
+    try:
+        for name in sorted(os.listdir("/sys/class/power_supply")):
+            if not name.startswith("BAT"):
+                continue
+            base = os.path.join("/sys/class/power_supply", name)
+            try:
+                capacity = int(open(os.path.join(base, "capacity"), encoding="utf-8").read().strip())
+            except (OSError, ValueError):
+                capacity = None
+            status = Stats._read(os.path.join(base, "status"))
+            battery = {"percent": capacity, "status": status}
+            break
+    except OSError:
+        pass
+    profile = _run_command(["powerprofilesctl", "get"]).strip() or None
+    return {"battery": battery, "profile": profile}
+
+
+def bar_monitor():
+    monitors = hypr_json("monitors", "-j") or []
+    out = []
+    for monitor in monitors if isinstance(monitors, list) else []:
+        if not isinstance(monitor, dict):
+            continue
+        try:
+            refresh = round(float(monitor.get("refreshRate") or 0.0), 1)
+        except (TypeError, ValueError):
+            refresh = 0.0
+        out.append({
+            "name": str(monitor.get("name") or ""),
+            "description": str(monitor.get("description") or ""),
+            "width": int(monitor.get("width") or 0),
+            "height": int(monitor.get("height") or 0),
+            "refresh": refresh,
+            "scale": monitor.get("scale"),
+            "focused": bool(monitor.get("focused")),
+        })
+    return {"monitors": out}
+
+
+def bar_keyboard():
+    data = hypr_json("getoption", "input:kb_layout", "-j") or {}
+    layout = str(data.get("str") or data.get("value") or "") if isinstance(data, dict) else ""
+    keys = []
+    devices = hypr_json("devices", "-j") or {}
+    if isinstance(devices, dict):
+        for keyboard in devices.get("keyboards") or []:
+            if isinstance(keyboard, dict) and keyboard.get("name"):
+                keys.append({
+                    "name": str(keyboard.get("name")),
+                    "layout": str(keyboard.get("layout") or ""),
+                })
+    if not layout and keys:
+        layout = keys[0]["layout"]
+    return {"layout": layout, "keyboards": keys}
+
+
+def bar_updates():
+    now = time.time()
+    if now - UPDATE_CACHE["at"] > 1800:
+        try:
+            result = subprocess.run(["omarchy-update-available"], capture_output=True,
+                                    text=True, timeout=20)
+            UPDATE_CACHE["available"] = result.returncode == 0
+            UPDATE_CACHE["at"] = now
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"available": bool(UPDATE_CACHE["available"])}
+
+
+def bar_detail(item_id):
+    if item_id == "yhcramo.weather":
+        return bar_weather()
+    if item_id == "yhcramo.system-stats":
+        return bar_system()
+    if item_id == "omarchy.elsewhen":
+        return bar_elsewhen(_bar_settings(item_id))
+    if item_id == "omarchy.clock":
+        return bar_clock(_bar_settings(item_id))
+    if item_id == "omarchy.workspaces":
+        return bar_workspaces()
+    if item_id == "omarchy.audio":
+        return bar_audio()
+    if item_id == "omarchy.network":
+        return bar_network()
+    if item_id == "omarchy.bluetooth":
+        return bar_bluetooth()
+    if item_id == "omarchy.power":
+        return bar_power()
+    if item_id == "omarchy.monitor":
+        return bar_monitor()
+    if item_id == "omarchy.keyboard-layout":
+        return bar_keyboard()
+    if item_id == "omarchy.system-update":
+        return bar_updates()
+    return None
+
+
+def bar_status(item_id):
+    """One short line per widget for the selection list (fast paths only)."""
+    try:
+        if item_id == "yhcramo.weather":
+            with WEATHER_LOCK:
+                cached = WEATHER_CACHE["data"]
+            if cached is None:
+                cached = bar_weather()
+            current = cached.get("current") or {}
+            temp = current.get("temp")
+            if temp is None or cached.get("error"):
+                return cached.get("where") or "No location"
+            return f"{round(float(temp))}° · {current.get('text') or ''}".strip(" ·")
+        if item_id == "yhcramo.system-stats":
+            snap = STATS.snapshot()
+            cpu = (snap.get("cpu") or {}).get("percent")
+            ram = (snap.get("ram") or {}).get("percent")
+            return f"CPU {cpu:.0f}% · RAM {ram:.0f}%" if cpu is not None and ram is not None else ""
+        if item_id == "omarchy.elsewhen":
+            cities = (_bar_settings(item_id).get("cities") or [])
+            return f"{len(cities)} cities" if cities else "No cities"
+        if item_id == "omarchy.clock":
+            return time.strftime("%H:%M")
+        if item_id == "omarchy.workspaces":
+            data = bar_workspaces()
+            count = len(data["workspaces"])
+            return f"Workspace {data['active']} · {count} open" if count else ""
+        if item_id == "omarchy.audio":
+            data = bar_audio()
+            return ("Muted" if data["muted"] else f"{data['volume']}%") + (f" · {data['sink']}" if data.get("sink") else "")
+        if item_id == "omarchy.network":
+            data = bar_network()
+            if data["wifi"]:
+                return data["wifi"]["ssid"]
+            if data["connections"]:
+                return data["connections"][0]["name"]
+            return "Not connected"
+        if item_id == "omarchy.bluetooth":
+            data = bar_bluetooth()
+            if not data["powered"]:
+                return "Off"
+            if data["connected"]:
+                return f"{len(data['connected'])} connected"
+            return "On"
+        if item_id == "omarchy.power":
+            data = bar_power()
+            battery = data.get("battery")
+            if battery and battery.get("percent") is not None:
+                return f"{battery['percent']}% · {battery.get('status') or ''}".strip(" ·")
+            return (data.get("profile") or "AC").capitalize()
+        if item_id == "omarchy.monitor":
+            data = bar_monitor()
+            focused = next((m for m in data["monitors"] if m["focused"]), None) or (data["monitors"][0] if data["monitors"] else None)
+            if focused:
+                return f"{focused['width']}×{focused['height']} @ {focused['refresh']:g} Hz"
+            return ""
+        if item_id == "omarchy.keyboard-layout":
+            return bar_keyboard().get("layout") or ""
+        if item_id == "omarchy.system-update":
+            return "Update available" if bar_updates().get("available") else "Up to date"
+    except Exception:
+        return ""
+    return ""
+
+
+def bar_items():
+    items = []
+    for item_id, _settings in shell_layout():
+        meta = BAR_SUPPORTED.get(item_id)
+        if not meta:
+            continue
+        items.append({
+            "id": item_id,
+            "title": meta[0],
+            "icon": meta[1],
+            "status": bar_status(item_id),
+        })
+    return items
+
+
+def bar_action(item_id, body):
+    action = str(body.get("action") or "")
+    if item_id == "omarchy.workspaces" and action == "focus":
+        try:
+            workspace = int(body.get("id"))
+        except (TypeError, ValueError):
+            return {"error": "bad workspace"}
+        hypr_dispatch("workspace", str(workspace))
+        time.sleep(0.15)
+        return bar_workspaces()
+    if item_id == "omarchy.audio":
+        if action in ("up", "down", "mute", "set"):
+            set_volume(action, body.get("value"))
+            return bar_audio()
+        return {"error": "bad action"}
+    return {"error": "no action for this widget"}
+
+
+# --------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------
 
@@ -4963,6 +5495,19 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 data["history"] = game_history()
             return self._send(200, data)
+        if path == "/api/bar":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._send(200, {"items": bar_items()})
+        if path.startswith("/api/bar/"):
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            from urllib.parse import unquote as _unquote
+            item_id = _unquote(path[len("/api/bar/"):])
+            detail = bar_detail(item_id)
+            if detail is None:
+                return self._send(404, {"error": "unknown widget"})
+            return self._send(200, detail)
         if path == "/api/art":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
@@ -6230,6 +6775,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 return self._send(400, {"error": "bad action"})
             return self._send(200, media_state())
+
+        if path.startswith("/api/bar/") and path.endswith("/action"):
+            from urllib.parse import unquote as _unquote
+            item_id = _unquote(path[len("/api/bar/"):-len("/action")])
+            if bar_detail(item_id) is None:
+                return self._send(404, {"error": "unknown widget"})
+            return self._send(200, bar_action(item_id, body))
 
         if path == "/api/volume":
             action = body.get("action")

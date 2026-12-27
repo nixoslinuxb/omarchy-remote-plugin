@@ -224,6 +224,16 @@ the paired connection — no adb, no scrcpy.
   Only the frame ring of the game window's own process tree is read, so a
   browser or video player cannot be reported as the game. Without rusthud the
   FPS card shows `—`.
+- **Bar widgets on the phone**: the phone's **Bar** page (the grid button on
+  the remote page) shows the widgets sitting on this computer's Omarchy bar in
+  bar order — Weather, System stats, World clocks, Clock, Workspaces, Audio,
+  Network, Bluetooth, Power, Monitors, Keyboard layout and Updates — each as a
+  native, animated, SVG-iconed page backed by `GET /api/bar` (list with a live
+  summary), `GET /api/bar/<id>` (widget detail) and `POST /api/bar/<id>/action`
+  (switch workspace, change volume). The layout and settings come from
+  `~/.config/omarchy/shell.json`; only widgets this plugin understands are
+  listed. Nothing on the computer's screen is streamed: the phone draws its
+  own pages from JSON.
 - **Lock and presentation**: the phone's **present** button (the screen icon in
   the action row) opens a page with **Lock computer** (locks this session the
   way Omarchy does: `omarchy-system-lock`, falling back to `loginctl
