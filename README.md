@@ -248,7 +248,18 @@ the paired connection — no adb, no scrcpy.
   `omarchy-hyprland-monitor-scaling`, `omarchy-hyprland-monitor-resolution`,
   `omarchy-display-text-size`). **Agents** shows the AI agent usage Omarchy
   collects (`~/.local/state/omarchy/agents/usage`: ready agents, today's
-  prompts and tokens, rate-limit bars with reset times, top models). The Weather page fetches
+  prompts and tokens, rate-limit bars with reset times, top models).
+  **Apps** lists the desktop entries in `~/.local/share/applications` and
+  `/usr/share/applications` and opens one on the computer with `gtk-launch`;
+  **Indicators** and **Tray** are read-only status pages (state files under
+  `~/.local/state/omarchy/indicators`, StatusNotifier items on the session
+  bus); **Shure MV7+** shows `omarchy-audio-mv7plus --json` when the
+  microphone is connected. Further controls: power-profile chips
+  (`omarchy-powerprofiles-set`), monitor rotation
+  (`omarchy-hyprland-monitor-rotate`), Bluetooth scan/pair/forget
+  (`omarchy-bluetooth`), Weather °C/°F (`unit` in shell.json) and location
+  (`omarchy-weather-location --set/--clear`), input devices
+  (`pactl set-default-source`) and the top processes in System. The Weather page fetches
   forecasts through this computer only after the local opt-in
   `omarchy-remote weather on` (off by default) and only while the Weather
   widget is on the bar; the reply is read with a byte cap and a total

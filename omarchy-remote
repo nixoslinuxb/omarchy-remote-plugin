@@ -1966,6 +1966,10 @@ BAR_SUPPORTED = {
     "omarchy.keyboard-layout": ("Keyboard layout", "keyboard"),
     "omarchy.system-update": ("Updates", "download"),
     "omarchy.agents": ("Agents", "agents"),
+    "omarchy.menu": ("Apps", "grid"),
+    "omarchy.indicators": ("Indicators", "bolt"),
+    "omarchy.tray": ("Tray", "upload"),
+    "omarchy.mv7plus": ("Shure MV7+", "mic"),
 }
 
 WMO_TEXT = {
@@ -2147,13 +2151,76 @@ def _weather_location():
     return "", None, None
 
 
+def _weather_unit():
+    for entry_id, settings in shell_layout():
+        if entry_id == "yhcramo.weather":
+            unit = str(settings.get("unit") or "metric").lower()
+            return "imperial" if unit.startswith("imperial") else "metric"
+    return "metric"
+
+
+def _set_weather_unit(unit):
+    """Writes the bar widget's unit setting into shell.json atomically."""
+    path = os.path.join(os.environ.get("XDG_CONFIG_HOME",
+                                       os.path.expanduser("~/.config")),
+                        "omarchy", "shell.json")
+    try:
+        with open(path, encoding="utf-8") as handle:
+            config = json.load(handle)
+    except (OSError, ValueError):
+        return False
+    layout = ((config.get("bar") or {}).get("layout") or {})
+    changed = False
+    for side in ("left", "centerBegin", "center", "centerEnd", "right"):
+        for entry in layout.get(side) or []:
+            if isinstance(entry, dict) and entry.get("id") == "yhcramo.weather":
+                entry["unit"] = unit
+                changed = True
+    if not changed:
+        return False
+    try:
+        _write_atomic(path, json.dumps(config, indent=2) + "\n")
+    except OSError:
+        return False
+    return True
+
+
+def _weather_with_unit(data):
+    """Returns a copy of the metric forecast converted to the widget's unit."""
+    unit = _weather_unit()
+    out = dict(data)
+    out["unit"] = "F" if unit == "imperial" else "C"
+    if unit != "imperial" or not data.get("current"):
+        return out
+    current = dict(data.get("current") or {})
+    current["temp"] = _c_to_f(current.get("temp"))
+    current["apparent"] = _c_to_f(current.get("apparent"))
+    current["wind"] = round((float(current.get("wind") or 0.0)) * 0.621371, 1) if current.get("wind") is not None else None
+    out["current"] = current
+    out["hourly"] = [
+        {**entry, "temp": _c_to_f(entry.get("temp"))} for entry in (data.get("hourly") or [])
+    ]
+    out["daily"] = [
+        {**entry, "max": _c_to_f(entry.get("max")), "min": _c_to_f(entry.get("min"))}
+        for entry in (data.get("daily") or [])
+    ]
+    return out
+
+
+def _c_to_f(value):
+    try:
+        return round(float(value) * 9.0 / 5.0 + 32.0, 1)
+    except (TypeError, ValueError):
+        return value
+
+
 def bar_weather():
     """Current conditions, the next 24 hours and 7 days from Open-Meteo."""
     with WEATHER_LOCK:
         now = time.time()
         cached = WEATHER_CACHE["data"]
         if cached is not None and now - WEATHER_CACHE["at"] < WEATHER_TTL:
-            return cached
+            return _weather_with_unit(cached)
     name, lat, lon = _weather_location()
     if lat is None or lon is None:
         return {"where": "", "error": "No weather location set on the computer"}
@@ -2231,7 +2298,7 @@ def bar_weather():
     with WEATHER_LOCK:
         WEATHER_CACHE["at"] = now
         WEATHER_CACHE["data"] = data
-    return data
+    return _weather_with_unit(data)
 
 
 def bar_system():
@@ -2249,7 +2316,32 @@ def bar_system():
         "disk": snapshot.get("disk") or {},
         "host": os.uname().nodename,
         "uptime": uptime,
+        "processes": _top_processes(),
     }
+
+
+def _top_processes(limit=8):
+    out = _run_command(["ps", "-eo", "pid,comm,%cpu,rss", "--sort=-%cpu", "--no-headers"], timeout=3)
+    processes = []
+    for line in out.splitlines()[: limit * 3]:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            cpu = float(parts[2].replace(",", "."))
+            rss_kb = int(parts[3])
+        except ValueError:
+            continue
+        processes.append({
+            "pid": pid,
+            "name": " ".join(parts[1:-2]),
+            "cpu": round(cpu, 1),
+            "rssMb": round(rss_kb / 1024.0, 1),
+        })
+        if len(processes) >= limit:
+            break
+    return processes
 
 
 def bar_elsewhen(settings):
@@ -2338,6 +2430,36 @@ def bar_audio():
     sinks.sort(key=lambda item: (not item["default"], item["description"].lower()))
     state["sinks"] = sinks
     state["defaultSink"] = default_name
+    default_source = _run_command(["pactl", "get-default-source"]).strip()
+    sources = []
+    raw_sources = _run_command(["pactl", "-f", "json", "list", "sources"])
+    try:
+        parsed_sources = json.loads(raw_sources or "[]")
+    except ValueError:
+        parsed_sources = []
+    for source in parsed_sources if isinstance(parsed_sources, list) else []:
+        if not isinstance(source, dict) or not source.get("name"):
+            continue
+        if str(source.get("monitor_of_sink") or "") not in ("", "None"):
+            continue
+        if str(source.get("name", "")).endswith(".monitor"):
+            continue
+        volumes = list((source.get("volume") or {}).values())
+        percent = None
+        if volumes:
+            match = re.search(r"(\d+)%", str(volumes[0].get("value_percent") or ""))
+            if match:
+                percent = int(match.group(1))
+        sources.append({
+            "name": str(source.get("name")),
+            "description": str(source.get("description") or source.get("name")),
+            "muted": bool(source.get("mute")),
+            "volume": percent,
+            "default": str(source.get("name")) == default_source,
+        })
+    sources.sort(key=lambda item: (not item["default"], item["description"].lower()))
+    state["sources"] = sources
+    state["defaultSource"] = default_source
     return state
 
 
@@ -2522,6 +2644,12 @@ def bar_bluetooth():
 
 
 def bar_power():
+    profiles = []
+    for line in _run_command(["omarchy-powerprofiles-list", "--active-state"]).splitlines():
+        parts = line.split()
+        if parts and re.fullmatch(r"[a-z-]+", parts[0]):
+            profiles.append({"name": parts[0], "active": len(parts) > 1 and parts[1] == "1"})
+    on_ac = True
     battery = None
     try:
         for name in sorted(os.listdir("/sys/class/power_supply")):
@@ -2537,8 +2665,10 @@ def bar_power():
             break
     except OSError:
         pass
+    if battery and str(battery.get("status") or "").lower() == "discharging":
+        on_ac = False
     profile = _run_command(["powerprofilesctl", "get"]).strip() or None
-    return {"battery": battery, "profile": profile}
+    return {"battery": battery, "profile": profile, "profiles": profiles, "onAc": on_ac}
 
 
 MONITOR_SCALE_PRESETS = ["1", "1.25", "1.6", "2", "3", "4"]
@@ -2659,7 +2789,7 @@ def bar_monitor():
             "height": height,
             "refresh": refresh,
             "scale": scale,
-            "rotation": monitor.get("transform"),
+            "rotation": int(monitor.get("transform") or 0),
             "focused": focused,
             "brightness": brightness if focused else None,
             "refreshes": refreshes,
@@ -2702,6 +2832,147 @@ def bar_updates():
     return {"available": bool(UPDATE_CACHE["available"])}
 
 
+MENU_CACHE = {"at": 0.0, "apps": []}
+MENU_TTL = 60.0
+APP_DIRS = [
+    ("~/.local/share/applications", os.path.expanduser("~/.local/share/applications")),
+    ("/usr/local/share/applications", "/usr/local/share/applications"),
+    ("/usr/share/applications", "/usr/share/applications"),
+]
+
+
+def bar_menu():
+    """Applications from the desktop entry files (~/.local and /usr/share)."""
+    now = time.time()
+    with WEATHER_LOCK:
+        if MENU_CACHE["apps"] and now - MENU_CACHE["at"] < MENU_TTL:
+            return {"apps": MENU_CACHE["apps"]}
+    apps = {}
+    for _label, directory in APP_DIRS:
+        try:
+            names = sorted(name for name in os.listdir(directory) if name.endswith(".desktop"))
+        except OSError:
+            continue
+        for name in names:
+            app_id = name[:-len(".desktop")]
+            if app_id in apps:
+                continue
+            try:
+                with open(os.path.join(directory, name), encoding="utf-8", errors="replace") as handle:
+                    text = handle.read()
+            except OSError:
+                continue
+            values = {}
+            in_entry = False
+            for line in text.splitlines():
+                line = line.strip()
+                if line.startswith("["):
+                    in_entry = line == "[Desktop Entry]"
+                    continue
+                if not in_entry or "=" not in line or line.startswith("#"):
+                    continue
+                key, value = line.split("=", 1)
+                values.setdefault(key.strip(), value.strip())
+            if values.get("Type", "Application") != "Application":
+                continue
+            if values.get("NoDisplay", "").lower() == "true" or values.get("Hidden", "").lower() == "true":
+                continue
+            name = values.get("Name", "")
+            exec_line = values.get("Exec", "")
+            if not name or not exec_line:
+                continue
+            apps[app_id] = {
+                "id": app_id,
+                "name": name,
+                "comment": values.get("Comment", ""),
+                "terminal": values.get("Terminal", "").lower() == "true",
+                "categories": [c for c in values.get("Categories", "").split(";") if c][:4],
+            }
+    ordered = sorted(apps.values(), key=lambda item: item["name"].lower())
+    with WEATHER_LOCK:
+        MENU_CACHE["at"] = now
+        MENU_CACHE["apps"] = ordered
+    return {"apps": ordered}
+
+
+def bar_indicators():
+    """The bar's indicator states: which status indicators are lit right now."""
+    state = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
+    indicators_dir = os.path.join(state, "omarchy", "indicators")
+    items = []
+    try:
+        names = sorted(os.listdir(indicators_dir))
+    except OSError:
+        names = []
+    labels = {
+        "stay-awake": "Stay awake",
+        "screen-recording": "Screen recording",
+        "dnd": "Do not disturb",
+        "night-light": "Night light",
+        "remote-session": "Remote session",
+        "reminder": "Reminders",
+    }
+    for name in names:
+        try:
+            content = open(os.path.join(indicators_dir, name), encoding="utf-8", errors="replace").read().strip()
+        except OSError:
+            continue
+        active = bool(content) and content not in ("0", "off", "false", "no")
+        # stay-awake holds a mode line like "as 0"; any content means it is on.
+        if name == "stay-awake":
+            active = bool(content)
+        items.append({
+            "id": name,
+            "label": labels.get(name, name.replace("-", " ").capitalize()),
+            "active": active,
+            "detail": content[:80],
+        })
+    if not items:
+        # No indicator state files: fall back to the two states we know from
+        # the session (muted output, stay-awake toggle).
+        items = [{"id": "stay-awake", "label": "Stay awake", "active": False, "detail": ""}]
+    return {"indicators": items}
+
+
+def bar_tray():
+    """StatusNotifier tray items registered on the session bus."""
+    items = []
+    try:
+        result = subprocess.run(
+            ["busctl", "--user", "get-property", "org.kde.StatusNotifierWatcher",
+             "/StatusNotifierWatcher", "org.kde.StatusNotifierWatcher",
+             "RegisteredStatusNotifierItems"],
+            capture_output=True, text=True, timeout=3)
+        text = result.stdout or ""
+        for match in re.finditer(r'"([^"]+)"', text):
+            entry = match.group(1)
+            if "/" in entry:
+                service, path = entry.split("/", 1)
+                service = service.split(".")[-1] if "." in service else service
+                items.append({"id": entry, "name": service.replace("-", " ")})
+            else:
+                items.append({"id": entry, "name": entry})
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"items": items}
+
+
+def bar_mv7plus():
+    """Shure MV7+ microphone panel state from Omarchy's helper (read-only)."""
+    tool = shutil.which("omarchy-audio-mv7plus")
+    if not tool:
+        return {"connected": False}
+    out = _run_command([tool, "--json"], timeout=4)
+    try:
+        data = json.loads(out or "{}")
+    except ValueError:
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data.setdefault("connected", False)
+    return data
+
+
 def bar_detail(item_id):
     if item_id == "yhcramo.weather":
         if not bar_weather_enabled():
@@ -2727,6 +2998,14 @@ def bar_detail(item_id):
         return bar_monitor()
     if item_id == "omarchy.agents":
         return bar_agents()
+    if item_id == "omarchy.menu":
+        return bar_menu()
+    if item_id == "omarchy.indicators":
+        return bar_indicators()
+    if item_id == "omarchy.tray":
+        return bar_tray()
+    if item_id == "omarchy.mv7plus":
+        return bar_mv7plus()
     if item_id == "omarchy.keyboard-layout":
         return bar_keyboard()
     if item_id == "omarchy.system-update":
@@ -2801,6 +3080,17 @@ def bar_status(item_id):
             elif data["todayPrompts"]:
                 parts.append(f"{data['todayPrompts']} prompts today")
             return " · ".join(parts)
+        if item_id == "omarchy.menu":
+            return f"{len(bar_menu()['apps'])} apps"
+        if item_id == "omarchy.indicators":
+            active = [i["label"] for i in bar_indicators()["indicators"] if i["active"]]
+            return ", ".join(active) if active else "None active"
+        if item_id == "omarchy.tray":
+            items = bar_tray()["items"]
+            return f"{len(items)} items" if items else "Empty"
+        if item_id == "omarchy.mv7plus":
+            data = bar_mv7plus()
+            return "Connected" if data.get("connected") else "Not connected"
         if item_id == "omarchy.keyboard-layout":
             return bar_keyboard().get("layout") or ""
         if item_id == "omarchy.system-update":
@@ -2957,6 +3247,13 @@ def bar_action(item_id, body):
             _run_command(["pactl", "set-default-sink", name])
             time.sleep(0.1)
             return bar_audio()
+        if action == "set_source":
+            name = str(body.get("name") or "")
+            if not name:
+                return {"error": "bad source"}
+            _run_command(["pactl", "set-default-source", name])
+            time.sleep(0.1)
+            return bar_audio()
         return {"error": "bad action"}
     if item_id == "omarchy.bluetooth":
         if action in ("power_on", "power_off"):
@@ -2969,6 +3266,40 @@ def bar_action(item_id, body):
                 return {"error": "bad device"}
             _run_command(["bluetoothctl", action, target], timeout=12)
             time.sleep(0.2)
+            return bar_bluetooth()
+        if action == "scan":
+            out = _run_command(["omarchy-bluetooth", "list", "--all", "--json"], timeout=14)
+            data = bar_bluetooth()
+            try:
+                found = json.loads(out or "[]")
+            except ValueError:
+                found = []
+            if isinstance(found, list):
+                data["discovered"] = [
+                    {
+                        "mac": str(item.get("address") or ""),
+                        "name": str(item.get("label") or item.get("name") or ""),
+                        "connected": bool(item.get("connected")),
+                        "paired": bool(item.get("paired") or item.get("bonded")),
+                    }
+                    for item in found if isinstance(item, dict) and item.get("address")
+                ]
+            else:
+                data["discovered"] = []
+            return data
+        if action == "pair":
+            target = str(body.get("mac") or "")
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", target):
+                return {"error": "bad device"}
+            _run_command(["omarchy-bluetooth", "pair", target], timeout=25)
+            time.sleep(0.5)
+            return bar_bluetooth()
+        if action == "forget":
+            target = str(body.get("mac") or "")
+            if not re.fullmatch(r"[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}", target):
+                return {"error": "bad device"}
+            _run_command(["omarchy-bluetooth", "forget", target], timeout=12)
+            time.sleep(0.3)
             return bar_bluetooth()
         return {"error": "bad action"}
     if item_id == "omarchy.network":
@@ -3002,7 +3333,77 @@ def bar_action(item_id, body):
             time.sleep(0.2)
             return bar_network()
         return {"error": "bad action"}
+    if item_id == "omarchy.power":
+        if action == "set_profile":
+            name = str(body.get("name") or "")
+            if name not in ("power-saver", "balanced", "performance"):
+                return {"error": "bad profile"}
+            data = bar_power()
+            domain = "ac" if data.get("onAc", True) else "battery"
+            _run_command(["omarchy-powerprofiles-set", domain, name], timeout=6)
+            time.sleep(0.2)
+            return bar_power()
+        return {"error": "bad action"}
+    if item_id == "yhcramo.weather":
+        if action == "set_unit":
+            unit = str(body.get("unit") or "")
+            if unit not in ("metric", "imperial"):
+                return {"error": "bad unit"}
+            if not _set_weather_unit(unit):
+                return {"error": "could not update shell.json"}
+            time.sleep(0.1)
+            return bar_weather()
+        if action == "set_location":
+            name = str(body.get("name") or "").strip()
+            if not name or len(name) > 80:
+                return {"error": "bad location"}
+            coords = body.get("coords")
+            command = ["omarchy-weather-location", "--set", name]
+            if isinstance(coords, str) and re.fullmatch(r"-?[0-9.]+,-?[0-9.]+", coords):
+                command.append(coords)
+            _run_command(command, timeout=6)
+            with WEATHER_LOCK:
+                WEATHER_CACHE["at"] = 0.0
+                WEATHER_CACHE["data"] = None
+            time.sleep(0.2)
+            return bar_weather()
+        if action == "clear_location":
+            _run_command(["omarchy-weather-location", "--clear"], timeout=6)
+            with WEATHER_LOCK:
+                WEATHER_CACHE["at"] = 0.0
+                WEATHER_CACHE["data"] = None
+            return bar_weather()
+        return {"error": "bad action"}
+    if item_id == "omarchy.menu":
+        if action == "launch":
+            app_id = str(body.get("id") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_.+@-]{1,120}", app_id):
+                return {"error": "bad app"}
+            known = {a["id"] for a in bar_menu()["apps"]}
+            if app_id not in known:
+                return {"error": "unknown app"}
+            launcher = shutil.which("gtk-launch")
+            if not launcher:
+                return {"error": "gtk-launch not found"}
+            try:
+                subprocess.Popen([launcher, app_id], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError as error:
+                return {"error": str(error)}
+            return {"launched": app_id}
+        return {"error": "bad action"}
     if item_id == "omarchy.monitor":
+        if action == "rotate":
+            name = str(body.get("name") or "")
+            try:
+                degrees = int(body.get("degrees"))
+            except (TypeError, ValueError):
+                return {"error": "bad rotation"}
+            if not name or degrees not in (0, 90, 180, 270):
+                return {"error": "bad rotation"}
+            _run_command(["omarchy-hyprland-monitor-rotate", "--monitor", name, str(degrees)], timeout=10)
+            time.sleep(0.4)
+            return bar_monitor()
         if action == "brightness":
             name = str(body.get("name") or "")
             try:
