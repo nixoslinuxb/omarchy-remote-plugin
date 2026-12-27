@@ -465,9 +465,49 @@ menu so you pick there.
   advertise.
 - The pointer daemon writes to `/dev/uinput`, which is what makes real clicks and
   drags possible. It is stopped with the service.
-- The terminal page runs a command you type on the phone in a new terminal
-  window on this computer. Anyone holding a paired phone can run commands as
-  your user — pair only your own devices.
+- **Per-phone permissions**: the actions that can run commands or change the
+  system are separate capabilities stored per phone in `devices.json`. They are
+  **off by default** for every phone and granted on the computer with
+  `omarchy-remote perms <phone> allow <permission>` (and `deny` to take it
+  back; `omarchy-remote perms` lists every phone and capability):
+  - `terminal` — the phone's terminal page may open a terminal on this computer
+    and run a command you type (`POST /api/terminal`);
+  - `system_update` — the Updates page may start `omarchy-update` on this
+    computer;
+  - `bluetooth_forget` — the Bluetooth page may remove a paired device from
+    this computer (connect/disconnect and scanning stay available);
+  - `apps_launch` — the Apps page may open an application from this computer's
+    launcher (allowed by default, can be denied).
+  The phone sees its own capabilities in `/api/state`; a refused action answers
+  HTTP 403 `permission required: <name>` and the phone shows a notice instead
+  of doing it. Only the computer's own bar client can change permissions
+  (`POST /api/device/permissions`), so a paired phone cannot widen its own.
+- **Confirmation on the phone**: removing the pairing, starting a system
+  update, and forgetting a Bluetooth device each ask "are you sure?" on the
+  phone before anything happens on the computer.
+- **Threat model, in short**: this plugin gives a paired phone the same trust
+  as someone at the keyboard for control (pointer, keyboard, media, clipboard,
+  notifications, files, mirroring, presentation) and an explicit, revocable
+  capability for the actions above. The pairing key only lives in the QR code
+  and rotates on every start; each phone holds its own token; the certificate
+  is pinned, so another machine on the LAN cannot pretend to be the computer
+  (and a changed certificate shows "scan the QR again" instead of silently
+  re-trusting). A phone that loses its token or is unpaired stops working at
+  once and its P2P grants, outbox, clipboard queue and notifications are
+  dropped. A stolen paired phone can still do anything its capabilities allow
+  until you unpair it from the bar — unpair phones you no longer have.
+
+## Development tests
+
+The service helpers have unit tests under `tests/` (standard library
+`unittest`, plus PyGObject which the service imports). Run them with the
+system Python:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+GitHub Actions runs the same tests (`.github/workflows/ci.yml`).
 
 Plugins run unsandboxed in the Omarchy shell. Read the code before enabling any
 third-party plugin, including this one.

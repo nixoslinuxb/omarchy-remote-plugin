@@ -726,6 +726,24 @@ LOCAL_DEVICE = "local"
 DEVICES_LOCK = threading.RLock()
 # How long a device counts as online after its last request.
 DEVICE_ONLINE_SECONDS = 8
+# Per-device capabilities. A paired phone is a trusted remote for media,
+# pointer, keyboard and notifications, but the actions that can run commands
+# or change the system are separate permissions the owner grants explicitly on
+# this computer (`omarchy-remote perms <device> allow terminal`). The local
+# bar client is always allowed everything.
+DEVICE_PERMS = ("terminal", "system_update", "bluetooth_forget", "apps_launch")
+DEFAULT_PERMS = {
+    "terminal": False,
+    "system_update": False,
+    "bluetooth_forget": False,
+    "apps_launch": True,
+}
+# (bar widget, action) pairs that need a permission before they run.
+BAR_ACTION_PERMS = {
+    ("omarchy.system-update", "update"): "system_update",
+    ("omarchy.bluetooth", "forget"): "bluetooth_forget",
+    ("omarchy.menu", "launch"): "apps_launch",
+}
 # Pairing attempts per address, so the key cannot be brute-forced from the LAN.
 PAIR_ATTEMPTS = {}
 PAIR_MAX_ATTEMPTS = 12
@@ -821,6 +839,37 @@ def device_by_token(token):
             if stored and len(stored) == len(encoded) and secrets.compare_digest(stored, encoded):
                 return device_id, entry
     return None, None
+
+
+def device_perms(device_id):
+    """The capabilities of one device; missing entries take DEFAULT_PERMS."""
+    if device_id == LOCAL_DEVICE:
+        return {perm: True for perm in DEVICE_PERMS}
+    entry = read_devices().get(device_id) or {}
+    stored = entry.get("perms") if isinstance(entry.get("perms"), dict) else {}
+    return {perm: bool(stored.get(perm, DEFAULT_PERMS[perm])) for perm in DEVICE_PERMS}
+
+
+def device_has_perm(device_id, perm):
+    return bool(device_perms(device_id).get(perm))
+
+
+def set_device_perm(device_id, perm, allow):
+    """Grants or revokes one capability of a paired device (not the bar)."""
+    if perm not in DEVICE_PERMS:
+        raise ValueError(f"unknown permission {perm!r}")
+    if device_id == LOCAL_DEVICE:
+        raise ValueError("the local client always has every permission")
+    with DEVICES_LOCK:
+        devices = read_devices()
+        entry = devices.get(device_id)
+        if not isinstance(entry, dict):
+            return False
+        perms = dict(device_perms(device_id))
+        perms[perm] = bool(allow)
+        entry["perms"] = perms
+        write_devices(devices)
+    return True
 
 
 def touch_device(device_id):
@@ -6764,6 +6813,13 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return ok
 
+    def _require_perm(self, perm):
+        """Answers 403 and returns False when this device lacks `perm`."""
+        if device_has_perm(self.device, perm):
+            return True
+        self._send(403, {"error": f"permission required: {perm}", "permission": perm})
+        return False
+
     def _require_auth(self, query):
         """Check the token and, only then, retire the absolute deadline.
 
@@ -6867,6 +6923,9 @@ class Handler(BaseHTTPRequestHandler):
                      "deviceName": (read_devices().get(self.device) or {}).get("name", ""),
                      "notificationsMuted": notifications_muted(),
                      "disconnected": os.path.exists(DISCONNECT_FILE),
+                     # What this phone may do on the computer; granted on the
+                     # computer with `omarchy-remote perms`.
+                     "permissions": device_perms(self.device),
                      # The local bar owns the session and always sees its true
                      # state; a phone only sees a session addressed to it, so a
                      # second paired phone never starts streaming uninvited.
@@ -7703,6 +7762,24 @@ class Handler(BaseHTTPRequestHandler):
                   flush=True)
             return self._send(200, {"ok": True, "accepted": action == "accept"})
 
+        if path == "/api/device/permissions":
+            # Only the owner at the computer (the bar's local client) changes
+            # what a phone may do; a phone cannot widen its own permissions.
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "the computer grants permissions"})
+            target = relay_phone(body.get("device"), self.device)
+            if target is None:
+                return self._send(404, {"error": "unknown device"})
+            if body.get("action") == "list":
+                return self._send(200, {"device": target, "permissions": device_perms(target)})
+            perm = str(body.get("perm") or "")
+            if perm not in DEVICE_PERMS:
+                return self._send(400, {"error": "unknown permission"})
+            allow = bool(body.get("allow"))
+            if not set_device_perm(target, perm, allow):
+                return self._send(404, {"error": "unknown device"})
+            return self._send(200, {"device": target, "permissions": device_perms(target)})
+
         if path == "/api/device/status":
             # The phone reports its battery so the bar can show it; the bar's
             # own client has no battery to report.
@@ -7830,6 +7907,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, reply)
 
         if path == "/api/terminal":
+            if not self._require_perm("terminal"):
+                return
             command = body.get("command")
             if not isinstance(command, str) or not command.strip():
                 return self._send(400, {"error": "empty command"})
@@ -8217,6 +8296,9 @@ class Handler(BaseHTTPRequestHandler):
             item_id = _unquote(path[len("/api/bar/"):-len("/action")])
             if bar_detail(item_id) is None:
                 return self._send(404, {"error": "unknown widget"})
+            needed = BAR_ACTION_PERMS.get((item_id, str(body.get("action") or "")))
+            if needed and not self._require_perm(needed):
+                return
             return self._send(200, bar_action(item_id, body))
 
         if path == "/api/volume":
@@ -8919,6 +9001,57 @@ def cmd_files(args):
     return 0
 
 
+def _print_perms():
+    devices = phone_devices()
+    if not devices:
+        print(f"{APP}: no phone paired yet")
+        return
+    header = f"{'phone':<22}" + "".join(f"{perm:<18}" for perm in DEVICE_PERMS)
+    print(header)
+    for device in devices:
+        perms = device_perms(device["id"])
+        row = f"{(device['name'] or device['id'])[:21]:<22}"
+        for perm in DEVICE_PERMS:
+            row += f"{'yes' if perms.get(perm) else 'no':<18}"
+        print(row)
+
+
+def cmd_perms(args):
+    if not args.device:
+        _print_perms()
+        return 0
+    devices = phone_devices()
+    if not devices:
+        print(f"{APP}: no phone paired yet", file=sys.stderr)
+        return 1
+    device_id = choose_device(args.device, devices)
+    if device_id is None:
+        print(f"{APP}: no phone named or identified by '{args.device}'", file=sys.stderr)
+        return 1
+    if args.action == "list":
+        print(f"{next((d['name'] for d in devices if d['id'] == device_id), device_id)}:")
+        perms = device_perms(device_id)
+        for perm in DEVICE_PERMS:
+            print(f"  {perm:<18} {'yes' if perms.get(perm) else 'no'}")
+        return 0
+    perm = args.perm
+    if perm not in DEVICE_PERMS:
+        print(f"{APP}: permission must be one of: {', '.join(DEVICE_PERMS)}", file=sys.stderr)
+        return 1
+    allow = args.action == "allow"
+    try:
+        changed = set_device_perm(device_id, perm, allow)
+    except ValueError as error:
+        print(f"{APP}: {error}", file=sys.stderr)
+        return 1
+    if not changed:
+        print(f"{APP}: no paired device {device_id}", file=sys.stderr)
+        return 1
+    name = next((d["name"] for d in devices if d["id"] == device_id), device_id)
+    print(f"{APP}: {name}: {perm} {'allowed' if allow else 'denied'}")
+    return 0
+
+
 def cmd_weather(args):
     settings = load_settings()
     if args.action in ("on", "off"):
@@ -9027,6 +9160,14 @@ def main(argv):
     fps_parser.add_argument("action", nargs="?", default="status",
                             choices=["on", "off", "status"],
                             help="opt in/out of the rusthud game FPS setup")
+    perms_parser = sub.add_parser("perms")
+    perms_parser.add_argument("device", nargs="?", default="",
+                              help="phone id or name; list all when omitted")
+    perms_parser.add_argument("action", nargs="?", default="list",
+                              choices=["list", "allow", "deny"],
+                              help="list, allow or deny one permission")
+    perms_parser.add_argument("perm", nargs="?", default="",
+                              help="terminal, system_update, bluetooth_forget or apps_launch")
     weather_parser = sub.add_parser("weather")
     weather_parser.add_argument("action", nargs="?", default="status",
                                 choices=["on", "off", "status"],
@@ -9061,6 +9202,8 @@ def main(argv):
         return cmd_fps(args)
     if args.cmd == "weather":
         return cmd_weather(args)
+    if args.cmd == "perms":
+        return cmd_perms(args)
     parser.print_help()
     return 2
 

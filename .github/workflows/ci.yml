@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Python and PyGObject
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3 python3-gi gir1.2-glib-2.0
+      - name: Byte-compile the service and helpers
+        run: python3 -m py_compile omarchy-remote omarchy-phone-files omarchy-phone-fuse phone_client.py
+      - name: Unit tests
+        run: python3 -m unittest discover -s tests -v
