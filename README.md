@@ -242,7 +242,13 @@ the paired connection — no adb, no scrcpy.
   and the ping to the gateway, the saved wired/wireless connections (tap to
   activate), connected devices and nearby Wi-Fi networks (tap to join, with a
   password field for secured ones), and **Updates** starts `omarchy-update` in
-  a floating terminal on the computer or re-checks. The Weather page fetches
+  a floating terminal on the computer or re-checks. **Monitors** sets the
+  brightness, scale, refresh rate and the desktop text size (shell, GTK apps
+  and terminals) through Omarchy's own tools (`omarchy-brightness-display`,
+  `omarchy-hyprland-monitor-scaling`, `omarchy-hyprland-monitor-resolution`,
+  `omarchy-display-text-size`). **Agents** shows the AI agent usage Omarchy
+  collects (`~/.local/state/omarchy/agents/usage`: ready agents, today's
+  prompts and tokens, rate-limit bars with reset times, top models). The Weather page fetches
   forecasts through this computer only after the local opt-in
   `omarchy-remote weather on` (off by default) and only while the Weather
   widget is on the bar; the reply is read with a byte cap and a total

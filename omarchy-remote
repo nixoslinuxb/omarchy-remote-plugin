@@ -1965,6 +1965,7 @@ BAR_SUPPORTED = {
     "omarchy.monitor": ("Monitors", "monitor"),
     "omarchy.keyboard-layout": ("Keyboard layout", "keyboard"),
     "omarchy.system-update": ("Updates", "download"),
+    "omarchy.agents": ("Agents", "agents"),
 }
 
 WMO_TEXT = {
@@ -2540,26 +2541,135 @@ def bar_power():
     return {"battery": battery, "profile": profile}
 
 
+MONITOR_SCALE_PRESETS = ["1", "1.25", "1.6", "2", "3", "4"]
+TEXT_SIZE_MIN = 9
+TEXT_SIZE_MAX = 20
+
+
+def _gcd(a, b):
+    while b:
+        a, b = b, a % b
+    return a
+
+
+def _clean_scale(scale, width, height):
+    """Omarchy's effective scale for a requested one (same rule the shell
+    uses: the scale snaps to 1/120 steps that divide the mode)."""
+    try:
+        requested, w, h = float(scale), float(width), float(height)
+    except (TypeError, ValueError):
+        return ""
+    if requested <= 0 or w <= 0 or h <= 0:
+        return ""
+    divisor = _gcd(round(w * 120), round(h * 120))
+    units = min(round(requested * 120), divisor)
+    while divisor % units != 0:
+        units += 1
+    value = units / 120.0
+    return str(round(value * 100) / 100)
+
+
+def _monitor_state():
+    """(brightness, focused name, monitors) from Omarchy's monitor state."""
+    out = _run_command(["omarchy-monitor-state"], timeout=4)
+    lines = out.splitlines()
+    brightness = None
+    focused = ""
+    monitors = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            try:
+                monitors = json.loads(stripped)
+            except ValueError:
+                pass
+            continue
+        if brightness is None:
+            try:
+                brightness = int(stripped)
+                continue
+            except ValueError:
+                pass
+        if stripped and not focused and not stripped.startswith(("{", "[")):
+            focused = stripped
+    return brightness, focused, monitors if isinstance(monitors, list) else []
+
+
+def _text_size_state():
+    out = _run_command(["omarchy-display-text-size"], timeout=3)
+    size = re.search(r"text size:\s*(\d+)", out)
+    gtk = re.search(r"text-scaling-factor:\s*([0-9.]+)", out)
+    term = re.search(r"terminal font:\s*(\d+)", out)
+    return {
+        "px": int(size.group(1)) if size else 12,
+        "min": TEXT_SIZE_MIN,
+        "max": TEXT_SIZE_MAX,
+        "gtk": float(gtk.group(1)) if gtk else 1.0,
+        "terminalPt": int(term.group(1)) if term else 9,
+    }
+
+
 def bar_monitor():
-    monitors = hypr_json("monitors", "-j") or []
-    out = []
-    for monitor in monitors if isinstance(monitors, list) else []:
+    out = _run_command(["hyprctl", "monitors", "-j"], timeout=3)
+    try:
+        live = json.loads(out or "[]")
+    except ValueError:
+        live = []
+    brightness, focused_name, state_monitors = _monitor_state()
+    state_by_name = {m.get("name"): m for m in state_monitors if isinstance(m, dict)}
+    out_list = []
+    for monitor in live if isinstance(live, list) else []:
         if not isinstance(monitor, dict):
             continue
+        name = str(monitor.get("name") or "")
         try:
             refresh = round(float(monitor.get("refreshRate") or 0.0), 1)
         except (TypeError, ValueError):
             refresh = 0.0
-        out.append({
-            "name": str(monitor.get("name") or ""),
+        width = int(monitor.get("width") or 0)
+        height = int(monitor.get("height") or 0)
+        try:
+            scale = float(monitor.get("scale") or 1.0)
+        except (TypeError, ValueError):
+            scale = 1.0
+        modes = monitor.get("availableModes") or (state_by_name.get(name) or {}).get("availableModes") or []
+        prefix = f"{width}x{height}@"
+        rates = {}
+        for mode in modes if isinstance(modes, list) else []:
+            text = str(mode)
+            if text.startswith(prefix) and text.endswith("Hz"):
+                try:
+                    rate = float(text[len(prefix):-2])
+                except ValueError:
+                    continue
+                whole = round(rate)
+                if whole not in rates or rate > rates[whole]:
+                    rates[whole] = rate
+        refreshes = [{"rate": rates[k], "whole": k} for k in sorted(rates, reverse=True)]
+        scales = []
+        for preset in MONITOR_SCALE_PRESETS:
+            effective = _clean_scale(preset, width, height)
+            if not any(item["effective"] == effective for item in scales):
+                scales.append({"value": preset, "effective": effective})
+        focused = bool(monitor.get("focused")) or name == focused_name
+        out_list.append({
+            "name": name,
             "description": str(monitor.get("description") or ""),
-            "width": int(monitor.get("width") or 0),
-            "height": int(monitor.get("height") or 0),
+            "width": width,
+            "height": height,
             "refresh": refresh,
-            "scale": monitor.get("scale"),
-            "focused": bool(monitor.get("focused")),
+            "scale": scale,
+            "rotation": monitor.get("transform"),
+            "focused": focused,
+            "brightness": brightness if focused else None,
+            "refreshes": refreshes,
+            "scales": scales,
         })
-    return {"monitors": out}
+    return {
+        "monitors": out_list,
+        "focused": focused_name,
+        "textSize": _text_size_state(),
+    }
 
 
 def bar_keyboard():
@@ -2615,6 +2725,8 @@ def bar_detail(item_id):
         return bar_power()
     if item_id == "omarchy.monitor":
         return bar_monitor()
+    if item_id == "omarchy.agents":
+        return bar_agents()
     if item_id == "omarchy.keyboard-layout":
         return bar_keyboard()
     if item_id == "omarchy.system-update":
@@ -2678,6 +2790,17 @@ def bar_status(item_id):
             if focused:
                 return f"{focused['width']}×{focused['height']} @ {focused['refresh']:g} Hz"
             return ""
+        if item_id == "omarchy.agents":
+            data = bar_agents()
+            if data["total"] == 0:
+                return "No agents"
+            peak = data.get("peakLimit")
+            parts = [f"{data['ready']} ready"]
+            if peak is not None:
+                parts.append(f"limit {round(peak)}%")
+            elif data["todayPrompts"]:
+                parts.append(f"{data['todayPrompts']} prompts today")
+            return " · ".join(parts)
         if item_id == "omarchy.keyboard-layout":
             return bar_keyboard().get("layout") or ""
         if item_id == "omarchy.system-update":
@@ -2702,6 +2825,107 @@ def bar_items():
             "status": bar_status(item_id),
         })
     return items
+
+
+def bar_agents():
+    """AI agent usage collected by Omarchy (usage/*.json in the state dir)."""
+    state = os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state"))
+    root = os.path.join(state, "omarchy", "agents")
+    usage_dir = os.path.join(root, "usage")
+    order = []
+    try:
+        with open(os.path.join(root, "order.json"), encoding="utf-8") as handle:
+            parsed = json.load(handle)
+        if isinstance(parsed, list):
+            for entry in parsed:
+                if isinstance(entry, str):
+                    order.append(entry)
+                elif isinstance(entry, dict) and entry.get("id"):
+                    order.append(str(entry["id"]))
+    except (OSError, ValueError):
+        pass
+    providers = []
+    try:
+        names = sorted(name for name in os.listdir(usage_dir) if name.endswith(".json"))
+    except OSError:
+        names = []
+    for filename in names:
+        try:
+            with open(os.path.join(usage_dir, filename), encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        limits = []
+        for entry in data.get("limits") or []:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                percent = float(entry.get("percent"))
+            except (TypeError, ValueError):
+                continue
+            if percent < 0:
+                continue
+            label = str(entry.get("label") or "")
+            title = str(entry.get("title") or "") or re.sub(r"\s*\(.*\)\s*", "", label).strip() or "Limit"
+            limits.append({
+                "title": title,
+                "percent": round(percent, 1),
+                "resetsAt": str(entry.get("resetsAt") or ""),
+            })
+        models = []
+        for model_name, usage in (data.get("modelUsage") or {}).items():
+            if not isinstance(usage, dict):
+                continue
+            tokens = 0
+            for key in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"):
+                try:
+                    tokens += int(usage.get(key) or 0)
+                except (TypeError, ValueError):
+                    pass
+            models.append({"name": str(model_name), "tokens": tokens})
+        models.sort(key=lambda item: -item["tokens"])
+        recent = []
+        for day in data.get("recentDays") or []:
+            if isinstance(day, dict) and day.get("date"):
+                recent.append({"date": str(day["date"]), "messages": int(day.get("messageCount") or 0)})
+        providers.append({
+            "id": str(data.get("id") or filename[:-5]),
+            "name": str(data.get("name") or data.get("id") or filename[:-5]),
+            "ready": bool(data.get("ready")),
+            "limits": limits,
+            "limitsStale": bool(data.get("limitsStale")),
+            "statusText": str(data.get("usageStatusText") or ""),
+            "authHelp": str(data.get("authHelpText") or ""),
+            "tier": str(data.get("tierLabel") or ""),
+            "todayPrompts": int(data.get("todayPrompts") or 0),
+            "todaySessions": int(data.get("todaySessions") or 0),
+            "todayTokens": int(data.get("todayTotalTokens") or 0),
+            "activeDays": int(data.get("activeDays") or 0),
+            "models": models[:5],
+            "recent": recent[-7:],
+            "updatedAt": str(data.get("updatedAt") or ""),
+        })
+    if order:
+        rank = {item_id: index for index, item_id in enumerate(order)}
+        providers.sort(key=lambda item: (rank.get(item["id"], 1000), item["name"].lower()))
+    else:
+        # Ready agents first, then by name; the bar shows the ready ones.
+        providers.sort(key=lambda item: (not item["ready"], item["name"].lower()))
+
+    def max_limit(provider):
+        return max((limit["percent"] for limit in provider["limits"]), default=None)
+
+    ready = [p for p in providers if p["ready"]]
+    return {
+        "providers": providers,
+        "ready": len(ready),
+        "total": len(providers),
+        "todayPrompts": sum(p["todayPrompts"] for p in providers),
+        "todayTokens": sum(p["todayTokens"] for p in providers),
+        "peakLimit": max((v for v in (max_limit(p) for p in providers) if v is not None), default=None),
+    }
 
 
 def bar_action(item_id, body):
@@ -2777,6 +3001,44 @@ def bar_action(item_id, body):
             _run_command(["nmcli", "radio", "wifi", "on" if action == "wifi_on" else "off"], timeout=6)
             time.sleep(0.2)
             return bar_network()
+        return {"error": "bad action"}
+    if item_id == "omarchy.monitor":
+        if action == "brightness":
+            name = str(body.get("name") or "")
+            try:
+                percent = max(1, min(100, int(round(float(body.get("value"))))))
+            except (TypeError, ValueError):
+                return {"error": "bad brightness"}
+            if not name:
+                return {"error": "bad monitor"}
+            _run_command(["omarchy-brightness-display", "--no-osd", "--monitor", name, f"{percent}%"], timeout=6)
+            time.sleep(0.25)
+            return bar_monitor()
+        if action == "scale":
+            name = str(body.get("name") or "")
+            value = str(body.get("value") or "")
+            if not name or not re.fullmatch(r"[0-9.]+", value):
+                return {"error": "bad scale"}
+            _run_command(["omarchy-hyprland-monitor-scaling", "--monitor", name, value], timeout=10)
+            time.sleep(0.4)
+            return bar_monitor()
+        if action == "refresh":
+            name = str(body.get("name") or "")
+            resolution = str(body.get("resolution") or "")
+            if not name or not re.fullmatch(r"\d+x\d+@[0-9.]+", resolution):
+                return {"error": "bad resolution"}
+            _run_command(["omarchy-hyprland-monitor-resolution", "--monitor", name, resolution], timeout=10)
+            time.sleep(0.5)
+            return bar_monitor()
+        if action == "text_size":
+            try:
+                size = int(round(float(body.get("value"))))
+            except (TypeError, ValueError):
+                return {"error": "bad text size"}
+            size = max(TEXT_SIZE_MIN, min(TEXT_SIZE_MAX, size))
+            _run_command(["omarchy-display-text-size", str(size)], timeout=8)
+            time.sleep(0.3)
+            return bar_monitor()
         return {"error": "bad action"}
     if item_id == "omarchy.system-update":
         if action == "update":
