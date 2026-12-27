@@ -242,7 +242,13 @@ the paired connection — no adb, no scrcpy.
   and the ping to the gateway, the saved wired/wireless connections (tap to
   activate), connected devices and nearby Wi-Fi networks (tap to join, with a
   password field for secured ones), and **Updates** starts `omarchy-update` in
-  a floating terminal on the computer or re-checks.
+  a floating terminal on the computer or re-checks. The Weather page fetches
+  forecasts through this computer only after the local opt-in
+  `omarchy-remote weather on` (off by default) and only while the Weather
+  widget is on the bar; the reply is read with a byte cap and a total
+  deadline. The FPS setup edits `autostart.lua` atomically through exclusive
+  temporary files and follows a symlinked file to its target, so a
+  dotfile-managed configuration stays linked.
 - **Lock and presentation**: the phone's **present** button (the screen icon in
   the action row) opens a page with **Lock computer** (locks this session the
   way Omarchy does: `omarchy-system-lock`, falling back to `loginctl

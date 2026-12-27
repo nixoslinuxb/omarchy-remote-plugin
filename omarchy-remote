@@ -2089,6 +2089,42 @@ def hypr_workspace(target):
         return False
 
 
+def bar_weather_opt_in():
+    """True when the user allowed the phone's Weather page to fetch forecasts
+    through this computer (it needs the desktop location and makes an outbound
+    request). Off by default; `omarchy-remote weather on` enables it."""
+    return bool(load_settings().get("barWeather"))
+
+
+def bar_weather_enabled():
+    """Weather data is served only with the local opt-in and only while the
+    Weather widget is actually on the computer's bar."""
+    if not bar_weather_opt_in():
+        return False
+    return any(item_id == "yhcramo.weather" for item_id, _settings in shell_layout())
+
+
+WEATHER_MAX_BYTES = 256 * 1024
+WEATHER_DEADLINE_SECONDS = 8.0
+
+
+def _read_bounded(response, limit, deadline):
+    """Reads a response body up to `limit` bytes, aborting at the deadline."""
+    chunks = []
+    total = 0
+    while True:
+        if time.monotonic() > deadline:
+            raise TimeoutError("weather response deadline exceeded")
+        chunk = response.read(16384)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise ValueError("weather response too large")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def _weather_location():
     state = os.environ.get("XDG_STATE_HOME",
                            os.path.expanduser("~/.local/state"))
@@ -2133,8 +2169,10 @@ def bar_weather():
         request = urllib.request.Request(url, headers={
             "User-Agent": "omarchy-shell (+https://github.com/omacom/omarchy)",
         })
+        deadline = time.monotonic() + WEATHER_DEADLINE_SECONDS
         with urllib.request.urlopen(request, timeout=6) as response:
-            raw = json.loads(response.read().decode("utf-8"))
+            body = _read_bounded(response, WEATHER_MAX_BYTES, deadline)
+            raw = json.loads(body.decode("utf-8"))
     except Exception as error:  # noqa: BLE001 - network failures are normal
         if cached is not None:
             return cached
@@ -2556,6 +2594,8 @@ def bar_updates():
 
 def bar_detail(item_id):
     if item_id == "yhcramo.weather":
+        if not bar_weather_enabled():
+            return None
         return bar_weather()
     if item_id == "yhcramo.system-stats":
         return bar_system()
@@ -2652,6 +2692,8 @@ def bar_items():
     for item_id, _settings in shell_layout():
         meta = BAR_SUPPORTED.get(item_id)
         if not meta:
+            continue
+        if item_id == "yhcramo.weather" and not bar_weather_enabled():
             continue
         items.append({
             "id": item_id,
@@ -5342,19 +5384,46 @@ def fps_opt_in():
 
 def _write_atomic(path, text, mode=None):
     """Replaces `path` with `text` through a temporary file in the same
-    directory, so Hyprland never sees a half-written autostart file."""
-    directory = os.path.dirname(path) or "."
-    tmp = os.path.join(directory, "." + os.path.basename(path) + ".omarchy-remote.tmp")
-    with open(tmp, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    directory, so Hyprland never sees a half-written autostart file.
+
+    A symlinked destination (dotfile managers often link autostart.lua into a
+    repository) is followed: the target file is replaced in the target's own
+    directory, so the symlink stays a symlink and dotfile updates keep
+    working. The temporary file is created exclusively and never follows a
+    link of its own.
+    """
+    target = os.path.realpath(path) if os.path.islink(path) else path
+    directory = os.path.dirname(target) or "."
+    base = os.path.basename(target)
+    fd = None
+    tmp = None
+    for _ in range(16):
+        candidate = os.path.join(directory, f".{base}.omarchy-remote.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            tmp = candidate
+            break
+        except FileExistsError:
+            continue
+    if fd is None or tmp is None:
+        raise OSError("cannot create a temporary file next to " + target)
     try:
-        if mode is None:
-            st = os.stat(path)
-            mode = st.st_mode & 0o7777
-        os.chmod(tmp, mode)
-    except OSError:
-        pass
-    os.replace(tmp, path)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        try:
+            if mode is None:
+                st = os.stat(target)
+                mode = st.st_mode & 0o7777
+            os.chmod(tmp, mode)
+        except OSError:
+            pass
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _remove_rusthud_markers(env_file, autostart, begin, end):
@@ -7764,6 +7833,22 @@ def cmd_files(args):
     return 0
 
 
+def cmd_weather(args):
+    settings = load_settings()
+    if args.action in ("on", "off"):
+        settings["barWeather"] = args.action == "on"
+        try:
+            save_settings(settings)
+        except OSError as error:
+            print(f"cannot save settings: {error}")
+            return 1
+        print(f"phone weather page: {'on' if args.action == 'on' else 'off'}")
+        return 0
+    on_bar = any(item_id == "yhcramo.weather" for item_id, _s in shell_layout())
+    print(f"weather opt-in={'on' if settings.get('barWeather', False) else 'off'} widget-on-bar={'yes' if on_bar else 'no'}")
+    return 0
+
+
 def cmd_fps(args):
     settings = load_settings()
     if args.action in ("on", "off"):
@@ -7856,6 +7941,10 @@ def main(argv):
     fps_parser.add_argument("action", nargs="?", default="status",
                             choices=["on", "off", "status"],
                             help="opt in/out of the rusthud game FPS setup")
+    weather_parser = sub.add_parser("weather")
+    weather_parser.add_argument("action", nargs="?", default="status",
+                                choices=["on", "off", "status"],
+                                help="allow the phone's Weather page to fetch forecasts through this computer")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "start"):
@@ -7884,6 +7973,8 @@ def main(argv):
         return cmd_live(args)
     if args.cmd == "fps":
         return cmd_fps(args)
+    if args.cmd == "weather":
+        return cmd_weather(args)
     parser.print_help()
     return 2
 
