@@ -236,12 +236,17 @@ the paired connection — no adb, no scrcpy.
   `~/.config/omarchy/shell.json`; only widgets this plugin understands are
   listed. Nothing on the computer's screen is streamed: the phone draws its
   own pages from JSON. Inside the pages: **Workspaces** switches the computer
-  (tiles, previous/next), **Audio** lists the output devices and lets you
+  (numbered tabs 1, 2, 3 …, previous/next; the page also lists the open
+  windows with their app icons and lets one be dragged onto a workspace
+  number to move the window there via `POST /api/bar/omarchy.workspaces/action`
+  `{"action":"move","address":…,"workspace":N}`, icons from
+  `GET /api/bar/omarchy.workspaces/icon?class=…`), **Audio** lists the output devices and lets you
   choose the default sink, **Bluetooth** toggles the radio and
   connects/disconnects paired devices, **Network** shows download/upload rates
   and the ping to the gateway, the saved wired/wireless connections (tap to
   activate), connected devices and nearby Wi-Fi networks (tap to join, with a
-  password field for secured ones), and **Updates** starts `omarchy-update` in
+  password field for secured ones; the password travels to NetworkManager over
+  D-Bus, never in a process argument list), and **Updates** starts `omarchy-update` in
   a floating terminal on the computer or re-checks. **Monitors** sets the
   brightness, scale, refresh rate and the desktop text size (shell, GTK apps
   and terminals) through Omarchy's own tools (`omarchy-brightness-display`,
