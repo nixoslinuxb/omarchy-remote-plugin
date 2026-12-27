@@ -3586,7 +3586,10 @@ RUSTHUD_HEADER_SIZE = 64
 RUSTHUD_SYNC_OFFSET = 64
 RUSTHUD_RING_OFFSET = 128
 RUSTHUD_MAX_CAPACITY = 1 << 20
-MANGOHUD_DIR = os.path.join(STATE_DIR, "mangohud")   # old logs, cleaned up
+MANGOHUD_DIR = os.path.join(STATE_DIR, "mangohud")   # old logs, owned by this plugin
+# FPS setup is opt-in: the user turns it on with `omarchy-remote fps on`
+# (or the bar's FPS toggle) before the service exports RUSTHUD=1 session-wide.
+SETTINGS_FILE = os.path.join(STATE_DIR, "settings.json")
 GAME = {"active": False, "class": "", "title": "", "address": "", "pid": 0,
         "since": 0}
 
@@ -4500,57 +4503,141 @@ def rusthud_fps(game_pid=0, window_secs=1.0):
     return round(fps, 1)
 
 
-def ensure_rusthud_setup():
-    """Make games record frames for this service when rusthud is installed.
+def load_settings():
+    """Plugin preferences stored in the state directory (JSON)."""
+    try:
+        with open(SETTINGS_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
 
-    Sets RUSTHUD=1 for the running session (systemd user manager), for future
-    sessions (environment.d) and for Hyprland (a marked block in autostart.lua)
-    so Vulkan apps pick up the implicit layer and OpenGL apps started with
-    `rusthud %command%` work too. Also removes the hidden MangoHud logger this
-    service used to install, so the two overlays never load together.
+
+def save_settings(settings):
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    tmp = SETTINGS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        json.dump(settings, handle, indent=2)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SETTINGS_FILE)
+
+
+def fps_opt_in():
+    """True when the user explicitly enabled the rusthud game FPS setup."""
+    return bool(load_settings().get("fps"))
+
+
+def _write_atomic(path, text, mode=None):
+    """Replaces `path` with `text` through a temporary file in the same
+    directory, so Hyprland never sees a half-written autostart file."""
+    directory = os.path.dirname(path) or "."
+    tmp = os.path.join(directory, "." + os.path.basename(path) + ".omarchy-remote.tmp")
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    try:
+        if mode is None:
+            st = os.stat(path)
+            mode = st.st_mode & 0o7777
+        os.chmod(tmp, mode)
+    except OSError:
+        pass
+    os.replace(tmp, path)
+
+
+def _remove_rusthud_markers(env_file, autostart, begin, end):
+    """Takes back only the markers this plugin wrote; a user's own RUSTHUD
+    setting or Hyprland configuration is left alone. Returns True when
+    something of ours was removed."""
+    removed = False
+    try:
+        with open(env_file, encoding="utf-8") as handle:
+            if handle.read().strip() == "RUSTHUD=1":
+                os.unlink(env_file)
+                removed = True
+    except OSError:
+        pass
+    try:
+        if os.path.isfile(autostart):
+            with open(autostart, encoding="utf-8") as handle:
+                text = handle.read()
+            if begin in text and end in text:
+                before = text[:text.index(begin)]
+                after = text[text.index(end) + len(end):]
+                updated = before.rstrip("\n") + "\n" + after.lstrip("\n")
+                if updated != text:
+                    _write_atomic(autostart, updated)
+                    removed = True
+    except OSError:
+        pass
+    if removed and shutil.which("systemctl"):
+        try:
+            subprocess.run(["systemctl", "--user", "unset-environment", "RUSTHUD"],
+                           capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return removed
+
+
+def _cleanup_old_mangohud(home, data):
+    """Removes the hidden per-user MangoHud logger earlier versions of this
+    plugin installed. Only files carrying our marker are removed; a user's
+    own MangoHud copy, its data directory and their logs are left alone."""
+    wrapper = os.path.join(home, ".local", "bin", "mangohud")
+    try:
+        with open(wrapper, encoding="utf-8", errors="replace") as handle:
+            if "Per-user MangoHud wrapper" in handle.read():
+                os.unlink(wrapper)
+    except OSError:
+        pass
+    layer_dir = os.path.join(data, "vulkan", "implicit_layer.d")
+    for name in ("MangoHud.x86_64.json", "MangoHud.x86.json"):
+        manifest = os.path.join(layer_dir, name)
+        try:
+            with open(manifest, encoding="utf-8") as handle:
+                if os.path.join(home, ".local", "share", "MangoHud") in handle.read():
+                    os.unlink(manifest)
+        except OSError:
+            pass
+    # ~/.local/state/omarchy-remote/mangohud is inside this plugin's own state
+    # directory (it only ever held our CSV logs), so removing it is safe.
+    try:
+        if os.path.isdir(MANGOHUD_DIR):
+            shutil.rmtree(MANGOHUD_DIR, ignore_errors=True)
+    except OSError:
+        pass
+
+
+def ensure_rusthud_setup():
+    """Applies the user's FPS choice for the game second screen.
+
+    rusthud needs `RUSTHUD=1` in the game environment. That is session-wide,
+    so it is opt-in: only when the user enabled it (`omarchy-remote fps on`,
+    stored in settings.json) does the service write RUSTHUD=1 to systemd, to
+    ~/.config/environment.d and to the marked block in Hyprland's
+    autostart.lua; turning it off (or having rusthud uninstalled) removes
+    exactly those markers again. The old hidden per-user MangoHud logger this
+    plugin used to install is cleaned up either way, touching only files
+    that carry our own marker.
     """
     installed = rusthud_available()
+    wanted = installed and fps_opt_in()
     env_dir = os.path.join(os.environ.get("XDG_CONFIG_HOME",
                                           os.path.expanduser("~/.config")),
                            "environment.d")
     env_file = os.path.join(env_dir, "90-omarchy-remote-fps.conf")
-    autostart = os.path.join(os.path.expanduser("~/.config"), "hypr", "autostart.lua")
+    autostart = os.path.join(os.path.expanduser("~"), ".config", "hypr", "autostart.lua")
     begin, end = "-- >>> omarchy-remote fps", "-- <<< omarchy-remote fps"
     home = os.path.expanduser("~")
     data = os.environ.get("XDG_DATA_HOME") or os.path.join(home, ".local", "share")
-    if not installed:
-        # No rusthud: take back our own markers so a removed rusthud does not
-        # leave a stale variable behind (a user's own RUSTHUD setting elsewhere
-        # is not touched).
-        try:
-            with open(env_file, encoding="utf-8") as handle:
-                if handle.read().strip() == "RUSTHUD=1":
-                    os.unlink(env_file)
-        except OSError:
-            pass
-        try:
-            if os.path.isfile(autostart):
-                with open(autostart, encoding="utf-8") as handle:
-                    text = handle.read()
-                if begin in text and end in text:
-                    before = text[:text.index(begin)]
-                    after = text[text.index(end) + len(end):]
-                    with open(autostart, "w", encoding="utf-8") as handle:
-                        handle.write(before.rstrip("\n") + "\n" + after.lstrip("\n"))
-        except OSError:
-            pass
-        if shutil.which("systemctl"):
-            try:
-                subprocess.run(["systemctl", "--user", "unset-environment", "RUSTHUD"],
-                               capture_output=True, timeout=5)
-            except (OSError, subprocess.SubprocessError):
-                pass
+    _cleanup_old_mangohud(home, data)
+    if not wanted:
+        _remove_rusthud_markers(env_file, autostart, begin, end)
         return False
     # 1. Environment for future and current sessions.
     try:
         os.makedirs(env_dir, exist_ok=True)
-        with open(env_file, "w", encoding="utf-8") as handle:
-            handle.write("RUSTHUD=1\n")
+        if not (os.path.isfile(env_file) and open(env_file, encoding="utf-8").read().strip() == "RUSTHUD=1"):
+            _write_atomic(env_file, "RUSTHUD=1\n", 0o644)
     except OSError:
         pass
     if shutil.which("systemctl"):
@@ -4560,13 +4647,11 @@ def ensure_rusthud_setup():
             subprocess.run(["systemctl", "--user", "unset-environment",
                             "MANGOHUD", "MANGOHUD_CONFIG"],
                            capture_output=True, timeout=5)
-            # The user manager only forgets a variable it imported from the
-            # old environment.d file after a reload.
             subprocess.run(["systemctl", "--user", "daemon-reload"],
                            capture_output=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
             pass
-    # 2. Hyprland environment (marked block; replaces the old MangoHud block).
+    # 2. Hyprland environment: a marked block, written atomically.
     block = f'{begin}\nhl.env("RUSTHUD", "1")\n{end}'
     try:
         if os.path.isfile(autostart):
@@ -4581,44 +4666,7 @@ def ensure_rusthud_setup():
             else:
                 updated = text.rstrip("\n") + "\n\n" + block + "\n"
             if updated != text:
-                with open(autostart, "w", encoding="utf-8") as handle:
-                    handle.write(updated)
-    except OSError:
-        pass
-    # 3. Remove the per-user hidden MangoHud this service installed earlier
-    #    (a system MangoHud package, if present, is left untouched).
-    system_mangohud = any(os.path.isfile(path) for path in (
-        "/usr/lib/libMangoHud.so", "/usr/lib/mangohud/lib64/libMangoHud.so",
-        "/usr/share/vulkan/implicit_layer.d/MangoHud.json",
-        "/usr/share/vulkan/implicit_layer.d/MangoHud.x86_64.json"))
-    if not system_mangohud:
-        wrapper = os.path.join(home, ".local", "bin", "mangohud")
-        try:
-            with open(wrapper, encoding="utf-8", errors="replace") as handle:
-                if "Per-user MangoHud wrapper" in handle.read():
-                    os.unlink(wrapper)
-        except OSError:
-            pass
-        layer_dir = os.path.join(data, "vulkan", "implicit_layer.d")
-        for name in ("MangoHud.x86_64.json", "MangoHud.x86.json"):
-            manifest = os.path.join(layer_dir, name)
-            try:
-                with open(manifest, encoding="utf-8") as handle:
-                    if os.path.join(home, ".local", "share", "MangoHud") in handle.read():
-                        os.unlink(manifest)
-            except OSError:
-                pass
-        try:
-            shutil.rmtree(os.path.join(data, "MangoHud"), ignore_errors=True)
-        except OSError:
-            pass
-        try:
-            shutil.rmtree(MANGOHUD_DIR, ignore_errors=True)
-        except OSError:
-            pass
-    try:
-        if os.path.isdir(MANGOHUD_DIR):
-            shutil.rmtree(MANGOHUD_DIR, ignore_errors=True)
+                _write_atomic(autostart, updated)
     except OSError:
         pass
     return True
@@ -6883,6 +6931,28 @@ def cmd_files(args):
     return 0
 
 
+def cmd_fps(args):
+    settings = load_settings()
+    if args.action in ("on", "off"):
+        if args.action == "on" and not rusthud_available():
+            print("rusthud is not installed on this computer; install it first "
+                  "(see ~/.local/share/rusthud or the rusthud README).")
+            return 1
+        settings["fps"] = args.action == "on"
+        try:
+            save_settings(settings)
+        except OSError as error:
+            print(f"cannot save settings: {error}")
+            return 1
+        applied = ensure_rusthud_setup()
+        print(f"game FPS setup: {'on' if applied else 'off'}")
+        return 0
+    installed = rusthud_available()
+    enabled = settings.get("fps", False)
+    print(f"fps opt-in={'on' if enabled else 'off'} rusthud={'installed' if installed else 'missing'}")
+    return 0
+
+
 def cmd_status(_args):
     pid = running_pid()
     if not pid:
@@ -6949,6 +7019,10 @@ def main(argv):
     live_deny = sub.add_parser("live-deny")
     live_deny.add_argument("--device", default="",
                            help="phone id or name whose live view is refused")
+    fps_parser = sub.add_parser("fps")
+    fps_parser.add_argument("action", nargs="?", default="status",
+                            choices=["on", "off", "status"],
+                            help="opt in/out of the rusthud game FPS setup")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "start"):
@@ -6975,6 +7049,8 @@ def main(argv):
     if args.cmd in ("live-allow", "live-deny"):
         args.allow = args.cmd == "live-allow"
         return cmd_live(args)
+    if args.cmd == "fps":
+        return cmd_fps(args)
     parser.print_help()
     return 2
 

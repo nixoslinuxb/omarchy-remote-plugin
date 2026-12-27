@@ -204,14 +204,23 @@ the paired connection — no adb, no scrcpy.
   `rusthud.x86_64.json` / `rusthud.x86.json` for 32-bit, also
   `/usr/share/vulkan/implicit_layer.d`) and OpenGL shim
   (`librusthud_gl.so`, loaded by `rusthud run` or `LD_PRELOAD`) count presents
-  in the game's own process. When rusthud is installed, the service writes a
-  marked env block to `~/.config/hypr/autostart.lua` and
-  `~/.config/environment.d/90-omarchy-remote-fps.conf`, exports `RUSTHUD=1` to
-  the running session (`systemctl --user set-environment`) and removes the
-  hidden MangoHud logger an earlier version of this plugin installed (a system
-  MangoHud package is left alone). Vulkan games (including every Steam/Proton
+  in the game's own process. The FPS setup is
+  **opt-in**: `omarchy-remote fps on` turns it on (stored in
+  `~/.local/state/omarchy-remote/settings.json`) and the service then writes a
+  marked block to `~/.config/hypr/autostart.lua` (atomically, via a temporary
+  file), `~/.config/environment.d/90-omarchy-remote-fps.conf` and exports
+  `RUSTHUD=1` to the running session (`systemctl --user set-environment`).
+  `omarchy-remote fps off` (or removing rusthud) removes exactly those
+  markers again, so nothing enables rusthud behind your back. The hidden
+  per-user MangoHud logger an earlier version of this plugin installed is
+  cleaned up by removing only files that carry this plugin's own marker; a
+  user's own MangoHud install, its `~/.local/share/MangoHud` data directory
+  and any system MangoHud package are left alone. Vulkan games (including every Steam/Proton
   title) then need no launch option; OpenGL-only games are started with
   `rusthud run -- %command%` (or `RUSTHUD=1 LD_PRELOAD=~/.local/share/rusthud/librusthud_gl.so`).
+  Without the opt-in the FPS card still works for a game you start yourself
+  with `rusthud %command%` or `RUSTHUD=1`; only the session-wide setup waits
+  for `omarchy-remote fps on`.
   Only the frame ring of the game window's own process tree is read, so a
   browser or video player cannot be reported as the game. Without rusthud the
   FPS card shows `—`.
