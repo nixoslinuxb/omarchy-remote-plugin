@@ -2885,6 +2885,7 @@ def bar_menu():
                 "id": app_id,
                 "name": name,
                 "comment": values.get("Comment", ""),
+                "icon": values.get("Icon", ""),
                 "terminal": values.get("Terminal", "").lower() == "true",
                 "categories": [c for c in values.get("Categories", "").split(";") if c][:4],
             }
@@ -2893,6 +2894,125 @@ def bar_menu():
         MENU_CACHE["at"] = now
         MENU_CACHE["apps"] = ordered
     return {"apps": ordered}
+
+
+ICON_CACHE = {}
+ICON_ROOTS = [
+    os.path.expanduser("~/.local/share/icons"),
+    os.path.expanduser("~/.icons"),
+    "/usr/share/icons",
+    "/usr/share/pixmaps",
+]
+ICON_THEME_ORDER = ["hicolor", "breeze", "Adwaita", "default", "HighContrast", "breeze-dark", "AdwaitaLegacy"]
+ICON_SIZE_ORDER = ["256x256", "512x512", "128x128", "128x128@2", "96x96", "64x64", "48x48", "32x32", "24x24", "22x22", "16x16", "scalable"]
+ICON_MAX_BYTES = 512 * 1024
+
+
+def _icon_score(path):
+    """Lower is better: preferred themes first, then sane icon sizes."""
+    parts = path.split(os.sep)[:-1]  # directories only; the file name may contain "x"
+    theme = "other"
+    size = "other"
+    for index, part in enumerate(parts):
+        if part == "icons" and index + 1 < len(parts):
+            theme = parts[index + 1]
+        if re.fullmatch(r"\d+x\d+(@\d+)?", part) or part in ("scalable", "symbolic"):
+            size = part
+    if theme == "pixmaps":
+        theme_rank = len(ICON_THEME_ORDER) + 1
+    elif theme in ICON_THEME_ORDER:
+        theme_rank = ICON_THEME_ORDER.index(theme)
+    else:
+        theme_rank = len(ICON_THEME_ORDER) + 2
+    if size in ICON_SIZE_ORDER:
+        size_rank = ICON_SIZE_ORDER.index(size)
+    else:
+        size_rank = len(ICON_SIZE_ORDER) + 1
+    ext_rank = 0 if path.endswith(".png") else (1 if path.endswith(".svg") else 2)
+    return (theme_rank, ext_rank, size_rank, len(path))
+
+
+def resolve_app_icon(icon_name):
+    """Absolute path of the icon file for a desktop entry's Icon= value."""
+    if not icon_name:
+        return None
+    if os.path.isabs(icon_name):
+        return icon_name if os.path.isfile(icon_name) else None
+    name = icon_name.strip()
+    names = [name] if os.path.splitext(name)[1] in (".png", ".svg", ".xpm") else [
+        name + ".png", name + ".svg", name + ".xpm"
+    ]
+    if name in ICON_CACHE:
+        cached = ICON_CACHE[name]
+        return cached if cached and os.path.isfile(cached) else None
+    found = []
+    for root in ICON_ROOTS:
+        if not os.path.isdir(root):
+            continue
+        for directory, subdirs, files in os.walk(root):
+            depth = directory[len(root):].count(os.sep)
+            if depth >= 5 or len(found) >= 60:
+                subdirs[:] = []
+                continue
+            lower = set(files)
+            for candidate in names:
+                if candidate in lower:
+                    found.append(os.path.join(directory, candidate))
+            subdirs[:] = [d for d in subdirs if d not in (
+                "symbolic", "status", "mimetypes", "emblems", "places", "devices", "actions", "cursors")]
+    if not found:
+        ICON_CACHE[name] = None
+        return None
+    found.sort(key=_icon_score)
+    ICON_CACHE[name] = found[0]
+    return found[0]
+
+
+SVG_PNG_CACHE = {}
+
+
+def _rasterize_svg(path):
+    """PNG bytes for an SVG icon (96 px) via rsvg-convert, cached; None when
+    the tool is not installed or the conversion fails."""
+    cached = SVG_PNG_CACHE.get(path)
+    if cached is not None:
+        return cached
+    tool = shutil.which("rsvg-convert")
+    if not tool:
+        return None
+    try:
+        result = subprocess.run([tool, "-w", "96", "-h", "96", path],
+                                capture_output=True, timeout=5)
+        if result.returncode != 0 or not result.stdout:
+            return None
+        SVG_PNG_CACHE[path] = result.stdout
+        return result.stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def bar_menu_icon(app_id):
+    """(bytes, content type) for one application's icon, or None."""
+    for app in bar_menu()["apps"]:
+        if app.get("id") == app_id:
+            path = resolve_app_icon(app.get("icon") or "")
+            if not path:
+                return None
+            try:
+                if os.path.getsize(path) > ICON_MAX_BYTES:
+                    return None
+                with open(path, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                return None
+            if path.endswith(".svg"):
+                raster = _rasterize_svg(path)
+                if raster is not None:
+                    return raster, "image/png"
+                return data, "image/svg+xml"
+            ctype = "image/png" if path.endswith(".png") else "image/x-xpixmap"
+            return data, ctype
+    return None
 
 
 def bar_indicators():
@@ -6512,6 +6632,14 @@ class Handler(BaseHTTPRequestHandler):
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
             return self._send(200, {"items": bar_items()})
+        if path == "/api/bar/omarchy.menu/icon":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            app_id = (query.get("id") or [""])[0]
+            icon = bar_menu_icon(app_id)
+            if icon is None:
+                return self._send(404, {"error": "no icon"})
+            return self._send(200, icon[0], icon[1])
         if path.startswith("/api/bar/"):
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})

@@ -250,7 +250,10 @@ the paired connection — no adb, no scrcpy.
   collects (`~/.local/state/omarchy/agents/usage`: ready agents, today's
   prompts and tokens, rate-limit bars with reset times, top models).
   **Apps** lists the desktop entries in `~/.local/share/applications` and
-  `/usr/share/applications` and opens one on the computer with `gtk-launch`;
+  `/usr/share/applications` with their own icons (`GET
+  /api/bar/omarchy.menu/icon?id=<app>` resolves the entry's `Icon=` in the
+  icon themes, rasterising SVG via `rsvg-convert` when available) and opens
+  one on the computer with `gtk-launch`;
   **Indicators** and **Tray** are read-only status pages (state files under
   `~/.local/state/omarchy/indicators`, StatusNotifier items on the session
   bus); **Shure MV7+** shows `omarchy-audio-mv7plus --json` when the
