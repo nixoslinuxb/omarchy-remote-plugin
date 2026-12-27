@@ -230,10 +230,19 @@ the paired connection — no adb, no scrcpy.
   Network, Bluetooth, Power, Monitors, Keyboard layout and Updates — each as a
   native, animated, SVG-iconed page backed by `GET /api/bar` (list with a live
   summary), `GET /api/bar/<id>` (widget detail) and `POST /api/bar/<id>/action`
-  (switch workspace, change volume). The layout and settings come from
+  (switch workspace, change volume, Bluetooth connect/disconnect and radio,
+  wired/wireless connection choice, Wi-Fi join, default audio output, start
+  the Omarchy update). The layout and settings come from
   `~/.config/omarchy/shell.json`; only widgets this plugin understands are
   listed. Nothing on the computer's screen is streamed: the phone draws its
-  own pages from JSON.
+  own pages from JSON. Inside the pages: **Workspaces** switches the computer
+  (tiles, previous/next), **Audio** lists the output devices and lets you
+  choose the default sink, **Bluetooth** toggles the radio and
+  connects/disconnects paired devices, **Network** shows download/upload rates
+  and the ping to the gateway, the saved wired/wireless connections (tap to
+  activate), connected devices and nearby Wi-Fi networks (tap to join, with a
+  password field for secured ones), and **Updates** starts `omarchy-update` in
+  a floating terminal on the computer or re-checks.
 - **Lock and presentation**: the phone's **present** button (the screen icon in
   the action row) opens a page with **Lock computer** (locks this session the
   way Omarchy does: `omarchy-system-lock`, falling back to `loginctl
