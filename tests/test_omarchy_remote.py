@@ -84,8 +84,12 @@ class TempHome(unittest.TestCase):
     def write(self, relative, text, mode=None):
         path = os.path.join(self.home, relative)
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
+        if isinstance(text, bytes):
+            with open(path, "wb") as handle:
+                handle.write(text)
+        else:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
         if mode is not None:
             os.chmod(path, mode)
         return path
@@ -210,32 +214,27 @@ class IndicatorTests(TempHome):
 
 
 class SettingsTests(TempHome):
-    def test_weather_unit_update_preserves_other_fields(self):
-        shell = {
-            "bar": {"layout": {"centerEnd": [
-                {"id": "yhcramo.weather", "unit": "metric"},
-                {"id": "omarchy.system-update"},
-            ]}},
-            "other": {"keep": True},
-        }
-        path = self.write(".config/omarchy/shell.json", json.dumps(shell, indent=2))
-        self.assertTrue(M._set_weather_unit("imperial"))
-        with open(path, encoding="utf-8") as handle:
-            updated = json.load(handle)
-        entry = updated["bar"]["layout"]["centerEnd"][0]
-        self.assertEqual(entry["unit"], "imperial")
-        self.assertEqual(updated["other"], {"keep": True})
-        self.assertEqual(updated["bar"]["layout"]["centerEnd"][1], {"id": "omarchy.system-update"})
-        # A concurrent edit made after the first read is preserved because the
-        # file is re-read under the lock before writing.
-        updated["other"]["concurrent"] = 7
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump(updated, handle, indent=2)
-        self.assertTrue(M._set_weather_unit("metric"))
-        with open(path, encoding="utf-8") as handle:
-            final = json.load(handle)
-        self.assertEqual(final["other"]["concurrent"], 7)
-        self.assertEqual(final["bar"]["layout"]["centerEnd"][0]["unit"], "metric")
+    def test_weather_unit_goes_through_the_shell_settings_writer(self):
+        calls = []
+
+        def fake_ipc(target_and_method, *args):
+            calls.append((target_and_method, args))
+            return "ok"
+
+        with mock.patch.object(M, "_shell_ipc", side_effect=fake_ipc):
+            self.assertTrue(M._set_weather_unit("imperial"))
+            self.assertTrue(M._set_weather_unit("metric"))
+            self.assertFalse(M._set_weather_unit("kelvin"))
+        self.assertEqual(calls[0], (("shell", "setBarWidget"),
+                                    ("yhcramo.weather", "unit", '"imperial"', "{}")))
+        self.assertEqual(calls[1][1][2], '"metric"')
+        # The plugin does not rewrite shell.json itself any more.
+        self.assertFalse(os.path.exists(os.path.join(self.config, "omarchy", "shell.json")))
+        # A shell that refuses or is missing means the change did not happen.
+        with mock.patch.object(M, "_shell_ipc", return_value=None):
+            self.assertFalse(M._set_weather_unit("imperial"))
+        with mock.patch.object(M, "_shell_ipc", return_value="could not find widget yhcramo.weather"):
+            self.assertFalse(M._set_weather_unit("imperial"))
 
     def test_weather_gating_and_unit_conversion(self):
         settings = M.load_settings()
@@ -271,6 +270,64 @@ class SettingsTests(TempHome):
         with self.assertRaises(TimeoutError):
             M._fetch_weather_json("/v1/forecast", 1024, time.monotonic() - 1.0)
 
+    def test_weather_fetch_deadline_interrupts_a_hanging_read(self):
+        import http.client as http_client
+
+        class HangingConnection:
+            sock = None
+
+            def __init__(self, host, timeout=None):
+                self.timeout = timeout
+
+            def request(self, *args, **kwargs):
+                time.sleep(5.0)
+
+            def close(self):
+                pass
+
+        started = time.monotonic()
+        with mock.patch.object(http_client, "HTTPSConnection", HangingConnection):
+            with self.assertRaises(TimeoutError):
+                M._fetch_weather_json("/v1/forecast", 1024, time.monotonic() + 0.15)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.5, f"deadline did not interrupt the read ({elapsed:.1f}s)")
+
+    def test_weather_fetch_rejects_oversized_body(self):
+        import http.client as http_client
+
+        class BigResponse:
+            status = 200
+            sock = None
+
+            def __init__(self):
+                self.left = 5000
+
+            def read(self, size=-1):
+                if self.left <= 0:
+                    return b""
+                chunk = b"x" * min(size, self.left)
+                self.left -= len(chunk)
+                return chunk
+
+        class BigConnection:
+            sock = None
+
+            def __init__(self, host, timeout=None):
+                pass
+
+            def request(self, *args, **kwargs):
+                pass
+
+            def getresponse(self):
+                return BigResponse()
+
+            def close(self):
+                pass
+
+        with mock.patch.object(http_client, "HTTPSConnection", BigConnection):
+            with self.assertRaises(ValueError):
+                M._fetch_weather_json("/v1/forecast", 1024, time.monotonic() + 5.0)
+
 
 class PathTests(unittest.TestCase):
     def test_safe_relative_parts_blocks_traversal_and_hidden_segments(self):
@@ -291,9 +348,9 @@ class NetworkTests(TempHome):
     def test_wifi_password_never_appears_in_arguments(self):
         calls = []
 
-        def fake_run(command, timeout=3):
+        def fake_run(command, **kwargs):
             calls.append(list(command))
-            return ""
+            return subprocess.CompletedProcess(command, 0, "Error: no network\n", "")
 
         with mock.patch.object(M, "_run_command", side_effect=fake_run), \
              mock.patch.object(M, "_nm_device_path", side_effect=RuntimeError("no nm")):
@@ -302,20 +359,55 @@ class NetworkTests(TempHome):
         for command in calls:
             self.assertNotIn("s3cret-pass", " ".join(command))
 
-    def test_saved_profile_activates_by_uuid(self):
+    def test_saved_profile_activates_by_uuid_and_checks_exit_status(self):
         calls = []
 
-        def fake_run(command, timeout=3):
+        def fake_subprocess_run(command, **kwargs):
             calls.append(list(command))
+            if "show" in command and "--active" in command:
+                return subprocess.CompletedProcess(command, 0, "OtherNet\n", "")
             if "show" in command:
-                return "uuid-1:SomeNetwork:802-11-wireless\n"
-            return "Device successfully activated"
+                return subprocess.CompletedProcess(cmd_list(command), 0, "uuid-1:SomeNetwork:802-11-wireless\n", "")
+            # nmcli connection up fails, but still prints a line: exit status decides.
+            return subprocess.CompletedProcess(command, 4, "Error: Connection activation failed: (7) Secrets were required\n", "")
 
-        with mock.patch.object(M, "_run_command", side_effect=fake_run):
+        def cmd_list(c):
+            return c
+
+        with mock.patch.object(M.subprocess, "run", side_effect=fake_subprocess_run), \
+             mock.patch.object(M, "_nm_device_path", side_effect=RuntimeError("no nm")):
             error = M.nm_wifi_connect("SomeNetwork", "ignored-secret")
-        self.assertIsNone(error)
-        self.assertEqual(calls[1][:4], ["nmcli", "connection", "up", "uuid"])
+        self.assertIsNotNone(error)
+        up_calls = [c for c in calls if "up" in c]
+        self.assertEqual(up_calls[0][:4], ["nmcli", "connection", "up", "uuid"])
         self.assertNotIn("ignored-secret", json.dumps(calls))
+
+    def test_saved_profile_success_requires_the_active_connection(self):
+        calls = []
+
+        def fake_subprocess_run(command, **kwargs):
+            calls.append(list(command))
+            if "--active" in command:
+                return subprocess.CompletedProcess(command, 0, "SomeNetwork\n", "")
+            if "show" in command:
+                return subprocess.CompletedProcess(command, 0, "uuid-1:SomeNetwork:802-11-wireless\n", "")
+            return subprocess.CompletedProcess(command, 0, "Device 'wlo1' successfully activated\n", "")
+
+        with mock.patch.object(M.subprocess, "run", side_effect=fake_subprocess_run):
+            self.assertIsNone(M.nm_wifi_connect("SomeNetwork", "ignored-secret"))
+        self.assertTrue(any("--active" in c for c in calls))
+
+    def test_saved_profile_exit_zero_but_not_active_is_failure(self):
+        def fake_subprocess_run(command, **kwargs):
+            if "--active" in command:
+                return subprocess.CompletedProcess(command, 0, "OtherNet\n", "")
+            if "show" in command:
+                return subprocess.CompletedProcess(command, 0, "uuid-1:SomeNetwork:802-11-wireless\n", "")
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with mock.patch.object(M.subprocess, "run", side_effect=fake_subprocess_run), \
+             mock.patch.object(M, "_nm_device_path", side_effect=RuntimeError("no nm")):
+            self.assertIsNotNone(M.nm_wifi_connect("SomeNetwork", "x"))
 
     def test_wifi_connect_rejects_empty_ssid(self):
         self.assertEqual(M.nm_wifi_connect("", "x"), "bad ssid")
@@ -379,12 +471,11 @@ class HyprTests(TempHome):
 
 
 class IconTests(TempHome):
-    def build_icon(self, relative, name):
-        path = self.write(relative + "/" + name, "data")
+    def build_icon(self, relative, name, data=b"data"):
+        path = self.write(relative + "/" + name, data)
         return path
 
     def test_resolve_prefers_hicolor_and_large_sizes(self):
-        small = self.build_icon(".local/share/icons/Adwaita/16x16/apps/demo.png", "demo.png") if False else None
         self.build_icon("icons_theme/Adwaita/48x48/apps/demo.png", "demo.png")
         self.build_icon("icons_theme/hicolor/16x16/apps/demo.png", "demo.png")
         big = self.build_icon("icons_theme/hicolor/256x256/apps/demo.png", "demo.png")
@@ -393,20 +484,60 @@ class IconTests(TempHome):
             self.assertEqual(M.resolve_app_icon("demo"), big)
             self.assertIsNone(M.resolve_app_icon("missing"))
 
-    def test_absolute_icon_outside_roots_is_not_served_for_unknown_apps(self):
+    def test_absolute_icon_outside_roots_is_refused(self):
         outside = self.write("elsewhere/secret.png", "secret")
+        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+            self.assertIsNone(M.resolve_app_icon(outside))
+
+    def test_desktop_entry_icon_pointing_at_non_image_is_not_served(self):
+        secret = self.write("icons_theme/hicolor/scalable/apps/evil.png", "this is not an image")
+        self.write("apps/evil.desktop", "[Desktop Entry]\nType=Application\nName=Evil\nExec=evil\nIcon=evil\n")
         with mock.patch.object(M, "APP_DIRS", [("t", os.path.join(self.home, "apps"))]), \
              mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
-            self.write("apps/demo.desktop", "[Desktop Entry]\nType=Application\nName=Demo\nExec=demo\nIcon=%s\n" % outside)
-            self.assertIsNone(M.bar_menu_icon("demo-not-in-list"))
-            self.assertIsNotNone(M.bar_menu_icon("demo"))
+            self.assertIsNone(M.bar_menu_icon("evil"))
 
-    def write(self, relative, text, mode=None):
-        path = os.path.join(self.home, relative)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
-            handle.write(text)
-        return path
+    def test_icon_reader_validates_image_and_size(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+        self.assertEqual(M._image_kind(png), "image/png")
+        self.assertEqual(M._image_kind(b"/* XPM */\nstatic char *x[] = {};"), "image/x-xpixmap")
+        self.assertEqual(M._image_kind(b"<?xml version=\"1.0\"?><svg xmlns=\"x\"></svg>"), "image/svg+xml")
+        self.assertIsNone(M._image_kind(b"just text"))
+        self.assertIsNone(M._image_kind(b"<html><body><svg></svg></body></html>"))
+        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+            real = self.write("icons_theme/hicolor/48x48/apps/ok.png", png)
+            read = M._read_icon_file(real)
+            self.assertIsNotNone(read)
+            self.assertEqual(read[1], "image/png")
+            huge = self.write("icons_theme/hicolor/48x48/apps/huge.png",
+                              b"\x89PNG\r\n\x1a\n" + b"0" * (M.ICON_MAX_BYTES + 10))
+            self.assertIsNone(M._read_icon_file(huge))
+            text = self.write("icons_theme/hicolor/48x48/apps/text.png", "server config file")
+            self.assertIsNone(M._read_icon_file(text))
+            self.assertIsNone(M._read_icon_file("/etc/passwd"))
+
+    def test_icon_symlink_is_resolved_only_inside_roots(self):
+        png = b"\x89PNG\r\n\x1a\n" + b"0" * 100
+        outside = self.write("outside/real.png", png)
+        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+            inside_dir = os.path.join(self.home, "icons_theme", "hicolor", "48x48", "apps")
+            os.makedirs(inside_dir, exist_ok=True)
+            link = os.path.join(inside_dir, "linked.png")
+            os.symlink(outside, link)
+            # Resolves outside the roots: refused even though the link sits inside.
+            self.assertIsNone(M._read_icon_file(link))
+
+    def test_svg_icon_is_rasterised_when_the_tool_exists(self):
+        tool = shutil.which("rsvg-convert")
+        if not tool:
+            self.skipTest("rsvg-convert not installed")
+        svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#f00"/></svg>'
+        self.write("icons_theme/hicolor/scalable/apps/demo.svg", svg)
+        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+            result = M._icon_response(os.path.join(self.home, "icons_theme", "hicolor", "scalable", "apps", "demo.svg"))
+        self.assertIsNotNone(result)
+        data, ctype = result
+        self.assertEqual(ctype, "image/png")
+        self.assertTrue(data.startswith(b"\x89PNG"))
 
 
 class AgentTests(TempHome):

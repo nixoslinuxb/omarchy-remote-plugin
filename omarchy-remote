@@ -24,6 +24,7 @@ Usage:
 import argparse
 import fcntl
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -2165,49 +2166,111 @@ WEATHER_MAX_BYTES = 256 * 1024
 WEATHER_DEADLINE_SECONDS = 8.0
 
 
-def _fetch_weather_json(path, limit, deadline):
-    """Fetches an HTTPS JSON document with a hard total deadline.
+class _WeatherAbort(Exception):
+    pass
 
-    The connecting, request and every socket read run with a timeout set to
-    whatever budget is left, so the whole operation finishes within
-    `deadline` (monotonic seconds) instead of only checking between reads that
-    may each block for seconds.
+
+def _fetch_weather_json(path, limit, deadline):
+    """Fetches an HTTPS JSON document within a hard total deadline.
+
+    The whole operation runs in a worker thread; the caller waits until the
+    deadline and, when it passes, shuts the socket down so a pending connect or
+    read is interrupted immediately instead of waiting for the network. Each
+    socket operation additionally gets the remaining budget as its timeout, so
+    a slow trickle cannot stretch the total either.
     """
+    import http.client as _http
+
+    result = {}
+    done = threading.Event()
+    state = {"connection": None, "aborted": False}
+    lock = threading.Lock()
+
     def remaining():
         left = deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("weather response deadline exceeded")
+        if left <= 0 or state["aborted"]:
+            raise _WeatherAbort("weather response deadline exceeded")
         return left
 
-    connection = http.client.HTTPSConnection("api.open-meteo.com", timeout=remaining())
-    try:
-        connection.request("GET", path, headers={
-            "User-Agent": "omarchy-shell (+https://github.com/omacom/omarchy)",
-            "Accept": "application/json",
-        })
-        if connection.sock is not None:
-            connection.sock.settimeout(remaining())
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError(f"weather response HTTP {response.status}")
-        chunks = []
-        total = 0
-        while True:
+    def abort():
+        with lock:
+            state["aborted"] = True
+            connection = state["connection"]
+        if connection is not None:
+            sock = getattr(connection, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            try:
+                connection.close()
+            except Exception:
+                pass
+
+    def work():
+        connection = None
+        try:
+            connection = _http.HTTPSConnection("api.open-meteo.com", timeout=remaining())
+            with lock:
+                if state["aborted"]:
+                    raise _WeatherAbort("weather response deadline exceeded")
+                state["connection"] = connection
+            connection.request("GET", path, headers={
+                "User-Agent": "omarchy-shell (+https://github.com/omacom/omarchy)",
+                "Accept": "application/json",
+            })
             if connection.sock is not None:
                 connection.sock.settimeout(remaining())
-            chunk = response.read(16384)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > limit:
-                raise ValueError("weather response too large")
-            chunks.append(chunk)
-        return json.loads(b"".join(chunks).decode("utf-8"))
-    finally:
-        try:
-            connection.close()
-        except Exception:
-            pass
+            response = connection.getresponse()
+            if response.status != 200:
+                raise ValueError(f"weather response HTTP {response.status}")
+            chunks = []
+            total = 0
+            while True:
+                if connection.sock is not None:
+                    connection.sock.settimeout(remaining())
+                try:
+                    chunk = response.read(16384)
+                except OSError as error:
+                    if state["aborted"]:
+                        raise _WeatherAbort("weather response deadline exceeded") from error
+                    raise
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > limit:
+                    raise ValueError("weather response too large")
+                chunks.append(chunk)
+            body = b"".join(chunks)
+            if state["aborted"]:
+                raise _WeatherAbort("weather response deadline exceeded")
+            result["value"] = json.loads(body.decode("utf-8"))
+        except BaseException as error:  # noqa: BLE001 - handed to the caller
+            result["error"] = error
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+            done.set()
+
+    worker = threading.Thread(target=work, name="rusthud-weather", daemon=True)
+    worker.start()
+    left = deadline - time.monotonic()
+    if not done.wait(max(0.0, left)):
+        abort()
+        raise TimeoutError("weather response deadline exceeded")
+    worker.join(timeout=0.2)
+    if state["aborted"]:
+        raise TimeoutError("weather response deadline exceeded")
+    if "error" in result:
+        error = result["error"]
+        if isinstance(error, _WeatherAbort):
+            raise TimeoutError("weather response deadline exceeded")
+        raise error
+    return result["value"]
 
 
 def _weather_location():
@@ -2239,61 +2302,32 @@ def _weather_unit():
     return "metric"
 
 
-def _update_shell_json(mutator):
-    """Changes shell.json under an exclusive lock with a fresh read.
+def _shell_ipc(target_and_method, *args):
+    """Runs `omarchy-shell <target> <method> <args...>` and returns its reply.
 
-    The shell keeps its own state in the same file; an earlier read followed
-    by a full rewrite could drop edits it made in between. The lock serialises
-    concurrent writers (the shell takes no lock, but the window is now a
-    single re-read + atomic replace) and only the requested field is changed
-    on the latest contents.
+    The Omarchy shell owns shell.json: its IPC mutator reads the live config it
+    holds, applies the change and persists it atomically, so a change made here
+    cannot overwrite the shell's own concurrent edits the way rewriting the
+    file from a private copy could.
     """
-    path = os.path.join(os.environ.get("XDG_CONFIG_HOME",
-                                       os.path.expanduser("~/.config")),
-                        "omarchy", "shell.json")
-    lock_path = path + ".omarchy-remote.lock"
+    tool = shutil.which("omarchy-shell")
+    if not tool:
+        return None
     try:
-        directory = os.path.dirname(path)
-        os.makedirs(directory, exist_ok=True)
-        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
-    except OSError:
-        return False
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
-        try:
-            with open(path, encoding="utf-8") as handle:
-                config = json.load(handle)
-        except (OSError, ValueError):
-            return False
-        if not isinstance(config, dict):
-            return False
-        changed = mutator(config)
-        if not changed:
-            return False
-        try:
-            _write_atomic(path, json.dumps(config, indent=2) + "\n")
-        except OSError:
-            return False
-        return True
-    finally:
-        try:
-            fcntl.flock(lock_fd, fcntl.LOCK_UN)
-        finally:
-            os.close(lock_fd)
+        result = subprocess.run([tool, *target_and_method, *args], capture_output=True,
+                                text=True, timeout=6)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return (result.stdout or "").strip() if result.returncode == 0 else None
 
 
 def _set_weather_unit(unit):
-    """Writes the bar widget's unit setting into shell.json."""
-    def mutate(config):
-        layout = ((config.get("bar") or {}).get("layout") or {})
-        changed = False
-        for side in ("left", "centerBegin", "center", "centerEnd", "right"):
-            for entry in layout.get(side) or []:
-                if isinstance(entry, dict) and entry.get("id") == "yhcramo.weather":
-                    entry["unit"] = unit
-                    changed = True
-        return changed
-    return _update_shell_json(mutate)
+    """Sets the Weather bar widget's unit through the shell's own settings writer."""
+    if unit not in ("metric", "imperial"):
+        return False
+    reply = _shell_ipc(("shell", "setBarWidget"), "yhcramo.weather", "unit",
+                       json.dumps(unit), "{}")
+    return reply == "ok"
 
 
 def _weather_with_unit(data):
@@ -2557,8 +2591,8 @@ def window_icon(class_name):
     """(bytes, content type) for the icon of the app owning a window class.
 
     Matches the desktop entry by StartupWMClass first, then by entry id, file
-    name or display name (case-insensitive), and resolves its Icon= through
-    the same theme lookup the Apps page uses.
+    name or display name (case-insensitive), and resolves its Icon= through the
+    same validated theme lookup the Apps page uses.
     """
     wanted = (class_name or "").strip().lower()
     if not wanted:
@@ -2573,29 +2607,13 @@ def window_icon(class_name):
             (app.get("name") or "").lower(),
         ]
         if wanted in keys:
-            priority = keys.index(wanted)
-            candidates.append((priority, app))
+            candidates.append((keys.index(wanted), app))
     candidates.sort(key=lambda item: item[0])
     for _priority, app in candidates:
-        path = resolve_app_icon(app.get("icon") or "")
-        if not path:
-            continue
-        try:
-            if os.path.getsize(path) > ICON_MAX_BYTES:
-                continue
-            with open(path, "rb") as handle:
-                data = handle.read()
-        except OSError:
-            continue
-        if path.endswith(".svg"):
-            raster = _rasterize_svg(path)
-            if raster is not None:
-                return raster, "image/png"
-            return data, "image/svg+xml"
-        ctype = "image/png" if path.endswith(".png") else "image/x-xpixmap"
-        return data, ctype
+        response = _icon_response(resolve_app_icon(app.get("icon") or ""))
+        if response is not None:
+            return response
     return None
-
 
 def bar_audio():
     state = volume_state()
@@ -2754,6 +2772,18 @@ def _nm_device_path():
     return bus, None
 
 
+def _active_connection_names():
+    """Names of the NetworkManager connections that are active right now."""
+    try:
+        result = subprocess.run(["nmcli", "-t", "-f", "NAME", "connection", "show", "--active"],
+                                capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    if result.returncode != 0:
+        return set()
+    return {line.strip() for line in (result.stdout or "").splitlines() if line.strip()}
+
+
 def nm_wifi_connect(ssid, password=""):
     """Connects to a Wi-Fi network; returns an error string or None.
 
@@ -2766,17 +2796,22 @@ def nm_wifi_connect(ssid, password=""):
     if not ssid:
         return "bad ssid"
     try:
-        saved = _run_command(["nmcli", "-t", "-f", "UUID,NAME,TYPE", "connection", "show"], timeout=6)
-        for line in saved.splitlines():
+        saved = subprocess.run(
+            ["nmcli", "-t", "-f", "UUID,NAME,TYPE", "connection", "show"],
+            capture_output=True, text=True, timeout=6)
+        for line in (saved.stdout or "").splitlines():
             parts = line.split(":")
             if len(parts) >= 3 and parts[1] == ssid and parts[2] == "802-11-wireless":
                 # Saved profile: activation uses NetworkManager's own secret
-                # store; no secret is passed here.
-                out = _run_command(["nmcli", "connection", "up", "uuid", parts[0]], timeout=25)
-                if "Error" not in out and "failed" not in out.lower():
+                # store; no secret is passed here. Its exit status decides,
+                # and the active connection list confirms the result.
+                up = subprocess.run(
+                    ["nmcli", "connection", "up", "uuid", parts[0]],
+                    capture_output=True, text=True, timeout=30)
+                if up.returncode == 0 and ssid in _active_connection_names():
                     return None
                 break
-    except Exception:
+    except (OSError, subprocess.SubprocessError):
         pass
     connection_path = None
     bus = None
@@ -3250,7 +3285,7 @@ def resolve_app_icon(icon_name):
     if not icon_name:
         return None
     if os.path.isabs(icon_name):
-        return icon_name if os.path.isfile(icon_name) else None
+        return icon_name if (os.path.isfile(icon_name) and _inside_icon_roots(icon_name)) else None
     name = icon_name.strip()
     names = [name] if os.path.splitext(name)[1] in (".png", ".svg", ".xpm") else [
         name + ".png", name + ".svg", name + ".xpm"
@@ -3284,47 +3319,139 @@ def resolve_app_icon(icon_name):
 SVG_PNG_CACHE = {}
 
 
-def _rasterize_svg(path):
-    """PNG bytes for an SVG icon (96 px) via rsvg-convert, cached; None when
-    the tool is not installed or the conversion fails."""
-    cached = SVG_PNG_CACHE.get(path)
+def _rasterize_svg_bytes(data):
+    """PNG bytes for a validated SVG document (96 px), or None when the tool is
+    not installed or the conversion fails or grows past the icon cap."""
+    key = hashlib.sha256(data).hexdigest()
+    cached = SVG_PNG_CACHE.get(key)
     if cached is not None:
         return cached
     tool = shutil.which("rsvg-convert")
     if not tool:
         return None
+    handle = None
     try:
-        result = subprocess.run([tool, "-w", "96", "-h", "96", path],
+        handle = tempfile.NamedTemporaryFile(suffix=".svg", delete=False)
+        with handle:
+            handle.write(data)
+        result = subprocess.run([tool, "-w", "96", "-h", "96", handle.name],
                                 capture_output=True, timeout=5)
-        if result.returncode != 0 or not result.stdout:
+        if result.returncode != 0 or not result.stdout or len(result.stdout) > ICON_MAX_BYTES:
             return None
-        SVG_PNG_CACHE[path] = result.stdout
+        if not result.stdout.startswith(b"\x89PNG\r\n\x1a\n"):
+            return None
+        SVG_PNG_CACHE[key] = result.stdout
         return result.stdout
     except (OSError, subprocess.SubprocessError):
         return None
+    finally:
+        if handle is not None:
+            try:
+                os.unlink(handle.name)
+            except OSError:
+                pass
+
+
+def _rasterize_svg(path):
+    """Kept for callers that already hold a safe path: reads it bounded first."""
+    read = _read_icon_file(path)
+    if read is None:
+        return None
+    _data, ctype, validated = read
+    if ctype != "image/svg+xml" or validated is None:
+        return None
+    return _rasterize_svg_bytes(validated)
+
+
+def _inside_icon_roots(path):
+    """True when `path` (already resolved) is under one of the icon roots."""
+    resolved = os.path.realpath(path)
+    for root in ICON_ROOTS:
+        root_real = os.path.realpath(root)
+        if resolved == root_real or resolved.startswith(root_real + os.sep):
+            return True
+    return False
+
+
+def _image_kind(data):
+    """Recognises an actual icon image; None when the bytes are anything else."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data.startswith(b"/* XPM */"):
+        return "image/x-xpixmap"
+    head = data[:4096].lstrip(b"\xef\xbb\xbf\r\n\t ")
+    if head.startswith(b"<?xml") or head.startswith(b"<svg") or head.startswith(b"<!DOCTYPE svg"):
+        if b"<svg" in head.lower():
+            return "image/svg+xml"
+    return None
+
+
+def _read_icon_file(path):
+    """Reads a candidate icon safely: (bytes, ctype, svg_bytes_or_None) or None.
+
+    The path must resolve inside the icon directories, the opened file must be
+    a regular file reached without following a link at open time, the read is
+    bounded to ICON_MAX_BYTES from that single descriptor, and the bytes must
+    actually be an image — a desktop entry's Icon= pointing at any other local
+    file is refused instead of being served to a phone.
+    """
+    if not path or not _inside_icon_roots(path):
+        return None
+    target = os.path.realpath(path)
+    fd = None
+    try:
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0))
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > ICON_MAX_BYTES:
+            return None
+        chunks = []
+        total = 0
+        while total <= ICON_MAX_BYTES:
+            chunk = os.read(fd, min(65536, ICON_MAX_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        data = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if len(data) > ICON_MAX_BYTES:
+        return None
+    kind = _image_kind(data)
+    if kind is None:
+        return None
+    return data, kind, data if kind == "image/svg+xml" else None
+
+
+def _icon_response(path):
+    """(bytes, content type) of a PNG/other image for an icon path, or None."""
+    read = _read_icon_file(path)
+    if read is None:
+        return None
+    data, kind, svg = read
+    if kind == "image/svg+xml":
+        raster = _rasterize_svg_bytes(svg)
+        if raster is not None:
+            return raster, "image/png"
+        return data, "image/svg+xml"
+    return data, kind
 
 
 def bar_menu_icon(app_id):
     """(bytes, content type) for one application's icon, or None."""
     for app in bar_menu()["apps"]:
         if app.get("id") == app_id:
-            path = resolve_app_icon(app.get("icon") or "")
-            if not path:
-                return None
-            try:
-                if os.path.getsize(path) > ICON_MAX_BYTES:
-                    return None
-                with open(path, "rb") as handle:
-                    data = handle.read()
-            except OSError:
-                return None
-            if path.endswith(".svg"):
-                raster = _rasterize_svg(path)
-                if raster is not None:
-                    return raster, "image/png"
-                return data, "image/svg+xml"
-            ctype = "image/png" if path.endswith(".png") else "image/x-xpixmap"
-            return data, ctype
+            return _icon_response(resolve_app_icon(app.get("icon") or ""))
     return None
 
 

@@ -265,13 +265,19 @@ the paired connection — no adb, no scrcpy.
   microphone is connected. Further controls: power-profile chips
   (`omarchy-powerprofiles-set`), monitor rotation
   (`omarchy-hyprland-monitor-rotate`), Bluetooth scan/pair/forget
-  (`omarchy-bluetooth`), Weather °C/°F (`unit` in shell.json) and location
+  (`omarchy-bluetooth`), Weather °C/°F (`unit`, written through the Omarchy
+  shell's own settings mutator over `omarchy-shell shell setBarWidget` so a
+  concurrent shell edit to `shell.json` is never overwritten) and location
   (`omarchy-weather-location --set/--clear`), input devices
   (`pactl set-default-source`) and the top processes in System. The Weather page fetches
   forecasts through this computer only after the local opt-in
   `omarchy-remote weather on` (off by default) and only while the Weather
   widget is on the bar; the reply is read with a byte cap and a total
-  deadline. The FPS setup edits `autostart.lua` atomically through exclusive
+  deadline enforced over the whole request (a timer shuts the socket down so a
+  hanging read is interrupted at the budget). Icon replies are read from one
+  descriptor with a 512 KiB cap and must be real image data (PNG/SVG/XPM),
+  resolved inside the icon directories only. Wi-Fi profile activation checks
+  `nmcli`'s exit status and confirms the connection became active. The FPS setup edits `autostart.lua` atomically through exclusive
   temporary files and follows a symlinked file to its target, so a
   dotfile-managed configuration stays linked.
 - **Lock and presentation**: the phone's **present** button (the screen icon in
