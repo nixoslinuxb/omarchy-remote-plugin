@@ -53,23 +53,32 @@ class TempHome(unittest.TestCase):
         }
         self._saved_env = {key: os.environ.get(key) for key in self.env}
         os.environ.update(self.env)
-        self.patches = [
-            mock.patch.object(M, "RUNTIME", self.runtime),
-            mock.patch.object(M, "STATE_DIR", os.path.join(self.state, "omarchy-remote")),
-            mock.patch.object(M, "SETTINGS_FILE", os.path.join(self.state, "omarchy-remote", "settings.json")),
-            mock.patch.object(M, "DEVICES_FILE", os.path.join(self.runtime, "devices.json")),
-            mock.patch.object(M, "PAIRING_FILE", os.path.join(self.runtime, "pairing")),
-            mock.patch.object(M, "PID_FILE", os.path.join(self.runtime, "pid")),
-            mock.patch.object(M, "STATE_FILE", os.path.join(self.runtime, "state.json")),
-            mock.patch.object(M, "QR_FILE", os.path.join(self.runtime, "pair.png")),
-            mock.patch.object(M, "MANGOHUD_DIR", os.path.join(self.state, "omarchy-remote", "mangohud")),
-            mock.patch.object(M, "MENU_CACHE", {"at": 0.0, "apps": []}),
-            mock.patch.object(M, "WEATHER_CACHE", {"at": 0.0, "data": None}),
-            mock.patch.object(M, "ICON_CACHE", {}),
-            mock.patch.object(M, "SVG_PNG_CACHE", {}),
-        ]
-        for patch in self.patches:
-            patch.start()
+        self.overrides = {
+            "RUNTIME": self.runtime,
+            "STATE_DIR": os.path.join(self.state, "omarchy-remote"),
+            "SETTINGS_FILE": os.path.join(self.state, "omarchy-remote", "settings.json"),
+            "DEVICES_FILE": os.path.join(self.runtime, "devices.json"),
+            "PAIRING_FILE": os.path.join(self.runtime, "pairing"),
+            "PID_FILE": os.path.join(self.runtime, "pid"),
+            "STATE_FILE": os.path.join(self.runtime, "state.json"),
+            "QR_FILE": os.path.join(self.runtime, "pair.png"),
+            "MANGOHUD_DIR": os.path.join(self.state, "omarchy-remote", "mangohud"),
+            "OUTBOX_ROOT": os.path.join(self.state, "omarchy-remote", "outbox"),
+            "MENU_CACHE": {"at": 0.0, "apps": []},
+            "WEATHER_CACHE": {"at": 0.0, "data": None},
+            "ICON_CACHE": {},
+            "SVG_PNG_CACHE": {},
+        }
+        self.patches = []
+        # The service is split into modules; each one looks up its own module
+        # globals, so a constant has to be overridden wherever it lives.
+        self.modules = [M, M._MOD_BAR, M._MOD_ICONS, M._MOD_DEVICES, M._MOD_MEDIA]
+        for module in self.modules:
+            for name, value in self.overrides.items():
+                if hasattr(module, name):
+                    patch = mock.patch.object(module, name, value)
+                    patch.start()
+                    self.patches.append(patch)
 
     def tearDown(self):
         for patch in reversed(self.patches):
@@ -221,7 +230,7 @@ class SettingsTests(TempHome):
             calls.append((target_and_method, args))
             return "ok"
 
-        with mock.patch.object(M, "_shell_ipc", side_effect=fake_ipc):
+        with mock.patch.object(M._MOD_BAR, "_shell_ipc", side_effect=fake_ipc):
             self.assertTrue(M._set_weather_unit("imperial"))
             self.assertTrue(M._set_weather_unit("metric"))
             self.assertFalse(M._set_weather_unit("kelvin"))
@@ -231,9 +240,9 @@ class SettingsTests(TempHome):
         # The plugin does not rewrite shell.json itself any more.
         self.assertFalse(os.path.exists(os.path.join(self.config, "omarchy", "shell.json")))
         # A shell that refuses or is missing means the change did not happen.
-        with mock.patch.object(M, "_shell_ipc", return_value=None):
+        with mock.patch.object(M._MOD_BAR, "_shell_ipc", return_value=None):
             self.assertFalse(M._set_weather_unit("imperial"))
-        with mock.patch.object(M, "_shell_ipc", return_value="could not find widget yhcramo.weather"):
+        with mock.patch.object(M._MOD_BAR, "_shell_ipc", return_value="could not find widget yhcramo.weather"):
             self.assertFalse(M._set_weather_unit("imperial"))
 
     def test_weather_gating_and_unit_conversion(self):
@@ -352,8 +361,8 @@ class NetworkTests(TempHome):
             calls.append(list(command))
             return subprocess.CompletedProcess(command, 0, "Error: no network\n", "")
 
-        with mock.patch.object(M, "_run_command", side_effect=fake_run), \
-             mock.patch.object(M, "_nm_device_path", side_effect=RuntimeError("no nm")):
+        with mock.patch.object(M._MOD_BAR, "_run_command", side_effect=fake_run), \
+             mock.patch.object(M._MOD_BAR, "_nm_device_path", side_effect=OSError("no bus")):
             error = M.nm_wifi_connect("SomeNetwork", "s3cret-pass")
         self.assertIsNotNone(error)
         for command in calls:
@@ -375,7 +384,7 @@ class NetworkTests(TempHome):
             return c
 
         with mock.patch.object(M.subprocess, "run", side_effect=fake_subprocess_run), \
-             mock.patch.object(M, "_nm_device_path", side_effect=RuntimeError("no nm")):
+             mock.patch.object(M._MOD_BAR, "_nm_device_path", side_effect=OSError("no bus")):
             error = M.nm_wifi_connect("SomeNetwork", "ignored-secret")
         self.assertIsNotNone(error)
         up_calls = [c for c in calls if "up" in c]
@@ -406,7 +415,7 @@ class NetworkTests(TempHome):
             return subprocess.CompletedProcess(command, 0, "", "")
 
         with mock.patch.object(M.subprocess, "run", side_effect=fake_subprocess_run), \
-             mock.patch.object(M, "_nm_device_path", side_effect=RuntimeError("no nm")):
+             mock.patch.object(M._MOD_BAR, "_nm_device_path", side_effect=OSError("no bus")):
             self.assertIsNotNone(M.nm_wifi_connect("SomeNetwork", "x"))
 
     def test_wifi_connect_rejects_empty_ssid(self):
@@ -431,7 +440,7 @@ class HyprTests(TempHome):
                 return clients
             return None
 
-        with mock.patch.object(M, "hypr_json", side_effect=fake_hypr_json):
+        with mock.patch.object(M._MOD_BAR, "hypr_json", side_effect=fake_hypr_json):
             data = M.bar_workspaces()
         self.assertEqual(data["count"], 4)
         self.assertEqual(data["active"], 1)
@@ -480,20 +489,20 @@ class IconTests(TempHome):
         self.build_icon("icons_theme/hicolor/16x16/apps/demo.png", "demo.png")
         big = self.build_icon("icons_theme/hicolor/256x256/apps/demo.png", "demo.png")
         self.build_icon("icons_theme/HighContrast/256x256/apps/demo.png", "demo.png")
-        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+        with mock.patch.object(M._MOD_ICONS, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
             self.assertEqual(M.resolve_app_icon("demo"), big)
             self.assertIsNone(M.resolve_app_icon("missing"))
 
     def test_absolute_icon_outside_roots_is_refused(self):
         outside = self.write("elsewhere/secret.png", "secret")
-        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+        with mock.patch.object(M._MOD_ICONS, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
             self.assertIsNone(M.resolve_app_icon(outside))
 
     def test_desktop_entry_icon_pointing_at_non_image_is_not_served(self):
         secret = self.write("icons_theme/hicolor/scalable/apps/evil.png", "this is not an image")
         self.write("apps/evil.desktop", "[Desktop Entry]\nType=Application\nName=Evil\nExec=evil\nIcon=evil\n")
-        with mock.patch.object(M, "APP_DIRS", [("t", os.path.join(self.home, "apps"))]), \
-             mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+        with mock.patch.object(M._MOD_BAR, "APP_DIRS", [("t", os.path.join(self.home, "apps"))]), \
+             mock.patch.object(M._MOD_ICONS, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
             self.assertIsNone(M.bar_menu_icon("evil"))
 
     def test_icon_reader_validates_image_and_size(self):
@@ -503,13 +512,13 @@ class IconTests(TempHome):
         self.assertEqual(M._image_kind(b"<?xml version=\"1.0\"?><svg xmlns=\"x\"></svg>"), "image/svg+xml")
         self.assertIsNone(M._image_kind(b"just text"))
         self.assertIsNone(M._image_kind(b"<html><body><svg></svg></body></html>"))
-        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+        with mock.patch.object(M._MOD_ICONS, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
             real = self.write("icons_theme/hicolor/48x48/apps/ok.png", png)
             read = M._read_icon_file(real)
             self.assertIsNotNone(read)
             self.assertEqual(read[1], "image/png")
             huge = self.write("icons_theme/hicolor/48x48/apps/huge.png",
-                              b"\x89PNG\r\n\x1a\n" + b"0" * (M.ICON_MAX_BYTES + 10))
+                              b"\x89PNG\r\n\x1a\n" + b"0" * (M._MOD_ICONS.ICON_MAX_BYTES + 10))
             self.assertIsNone(M._read_icon_file(huge))
             text = self.write("icons_theme/hicolor/48x48/apps/text.png", "server config file")
             self.assertIsNone(M._read_icon_file(text))
@@ -518,7 +527,7 @@ class IconTests(TempHome):
     def test_icon_symlink_is_resolved_only_inside_roots(self):
         png = b"\x89PNG\r\n\x1a\n" + b"0" * 100
         outside = self.write("outside/real.png", png)
-        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+        with mock.patch.object(M._MOD_ICONS, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
             inside_dir = os.path.join(self.home, "icons_theme", "hicolor", "48x48", "apps")
             os.makedirs(inside_dir, exist_ok=True)
             link = os.path.join(inside_dir, "linked.png")
@@ -532,7 +541,7 @@ class IconTests(TempHome):
             self.skipTest("rsvg-convert not installed")
         svg = b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="#f00"/></svg>'
         self.write("icons_theme/hicolor/scalable/apps/demo.svg", svg)
-        with mock.patch.object(M, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
+        with mock.patch.object(M._MOD_ICONS, "ICON_ROOTS", [os.path.join(self.home, "icons_theme")]):
             result = M._icon_response(os.path.join(self.home, "icons_theme", "hicolor", "scalable", "apps", "demo.svg"))
         self.assertIsNotNone(result)
         data, ctype = result
