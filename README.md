@@ -55,7 +55,10 @@ the paired connection — no adb, no scrcpy.
   surface in a top or overlay layer (notification, bar popup, ...) drawn above
   the window there. The session-lock state comes from a fresh monitor query
   (Hyprland reports an active lock as `LOCK` in `solitaryBlockedBy`, the same
-  evidence `omarchy-hyprland-session-locked` uses; a locked or unreadable state
+  evidence `omarchy-hyprland-session-locked` uses; Hyprland 0.57 sends that
+  field as `null` while a fullscreen window is solitary, which is read as "no
+  blockers" just like omarchy's own script, so going fullscreen keeps the
+  stream rather than pausing it; a locked or unreadable state
   pauses and drops queued frames, and approval/resume needs fresh unlocked
   evidence).
   If the window is still visible (a fullscreen toggle, a move or a resize) the

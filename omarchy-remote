@@ -2358,6 +2358,14 @@ class LiveSession:
         and is no evidence either way; missing, malformed or all-unreadable
         monitor data is "unknown". Callers must treat anything other than
         "unlocked" as covering the screen.
+
+        Hyprland 0.57 sends an explicit JSON null for "no blockers" while a
+        monitor's window is fullscreen/solitary (and a list such as
+        ["WINDOWED", "CANDIDATE"] otherwise); omarchy's own
+        omarchy-hyprland-session-locked reads it as `.solitaryBlockedBy // []`.
+        Null is therefore an empty blocker list, not missing evidence: without
+        this, every fullscreen video made the verifier answer "unknown" and
+        paused the live view for good. An absent key is still "unknown".
         """
         if not isinstance(monitors, list) or not monitors:
             return "unknown"
@@ -2365,7 +2373,11 @@ class LiveSession:
         for monitor in monitors:
             if not isinstance(monitor, dict):
                 return "unknown"
+            if "solitaryBlockedBy" not in monitor:
+                return "unknown"
             blockers = monitor.get("solitaryBlockedBy")
+            if blockers is None:
+                blockers = []
             if not isinstance(blockers, list):
                 return "unknown"
             if not all(isinstance(blocker, str) for blocker in blockers):

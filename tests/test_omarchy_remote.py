@@ -592,6 +592,64 @@ class AgentTests(TempHome):
         self.assertEqual([limit["percent"] for limit in provider["limits"]], [42.0])
 
 
+class LiveWindowTests(TempHome):
+    """The live-view verifier and the compositor evidence it relies on."""
+
+    def session(self):
+        return M.LiveSession()
+
+    def test_fullscreen_null_blockers_is_unlocked_not_unknown(self):
+        # Hyprland 0.57: fullscreen/solitary window -> solitaryBlockedBy null.
+        live = self.session()
+        self.assertEqual(live._lock_state([
+            {"id": 0, "activeWorkspace": {"id": 1}, "solitaryBlockedBy": None},
+        ]), "unlocked")
+        self.assertEqual(live._lock_state([
+            {"id": 0, "solitaryBlockedBy": ["WINDOWED", "CANDIDATE"]},
+        ]), "unlocked")
+
+    def test_lock_evidence_is_still_fail_closed(self):
+        live = self.session()
+        self.assertEqual(live._lock_state([{"solitaryBlockedBy": ["LOCK"]}]), "locked")
+        self.assertEqual(live._lock_state([{"solitaryBlockedBy": ["WORKSPACE"]}]), "unknown")
+        self.assertEqual(live._lock_state([{"id": 0}]), "unknown")
+        self.assertEqual(live._lock_state([{"solitaryBlockedBy": "LOCK"}]), "unknown")
+        self.assertEqual(live._lock_state([]), "unknown")
+        self.assertEqual(live._lock_state(None), "unknown")
+
+    def test_fullscreen_window_verifies_ok_with_null_blockers(self):
+        live = self.session()
+        monitors = [{"id": 0, "name": "DP-2", "x": 0, "y": 0, "width": 3440,
+                     "height": 1440, "activeWorkspace": {"id": 1},
+                     "solitaryBlockedBy": None}]
+        layers = {"DP-2": {"levels": {
+            "0": [{"namespace": "omarchy-background", "alpha": 1,
+                   "x": 0, "y": 0, "w": 3440, "h": 1440}],
+            "2": [{"namespace": "omarchy-bar", "alpha": 0,
+                   "x": 0, "y": 0, "w": 3440, "h": 24}],
+        }}}
+        clients = [
+            {"address": "0xabc", "class": "helium", "monitor": 0, "at": [0, 0],
+             "size": [3440, 1440], "workspace": {"id": 1}, "fullscreen": 2,
+             "focusHistoryID": 0, "mapped": True, "hidden": False},
+            {"address": "0xdef", "class": "foot", "monitor": 0, "at": [3447, 36],
+             "size": [1662, 1392], "workspace": {"id": 1}, "fullscreen": 0,
+             "focusHistoryID": 1, "mapped": True, "hidden": False},
+        ]
+        window = {"address": "0xabc", "class": "helium"}
+        state, region = live._evaluate_window(clients, monitors, window=window, layers=layers)
+        self.assertEqual(state, "ok")
+        self.assertEqual(region, {"x": 0, "y": 0, "w": 3440, "h": 1440, "monitor": 0})
+        # A visible top-layer surface over the fullscreen region still hides it.
+        layers["DP-2"]["levels"]["2"][0]["alpha"] = 1
+        state, _ = live._evaluate_window(clients, monitors, window=window, layers=layers)
+        self.assertEqual(state, "hidden")
+        # A lock blocks a fullscreen window as well.
+        monitors[0]["solitaryBlockedBy"] = ["LOCK"]
+        state, _ = live._evaluate_window(clients, monitors, window=window, layers=layers)
+        self.assertEqual(state, "hidden")
+
+
 class HttpIntegrationTests(TempHome):
     """End-to-end HTTP checks against the real request handler on a local port."""
 
