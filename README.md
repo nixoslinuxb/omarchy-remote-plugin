@@ -506,7 +506,11 @@ menu so you pick there.
 ## Development tests
 
 The service helpers have unit tests under `tests/` (standard library
-`unittest`, plus PyGObject which the service imports). Run them with the
+`unittest`, plus PyGObject which the service imports), including an
+in-process HTTP integration suite that drives the real request handler on a
+local port: authentication, the 403 permission gates and immediate revocation,
+pairing key exchange and attempt rate limiting, bad JSON, oversized bodies and
+closed unauthenticated connections. Run them with the
 system Python:
 
 ```bash

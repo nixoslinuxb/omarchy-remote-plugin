@@ -68,6 +68,7 @@ class TempHome(unittest.TestCase):
             "WEATHER_CACHE": {"at": 0.0, "data": None},
             "ICON_CACHE": {},
             "SVG_PNG_CACHE": {},
+            "LOG_FILE": os.path.join(self.runtime, "service.log"),
         }
         self.patches = []
         # The service is split into modules; each one looks up its own module
@@ -589,6 +590,155 @@ class AgentTests(TempHome):
         self.assertEqual(provider["activeDays"], 0)
         self.assertEqual(provider["recent"][0]["messages"], 0)
         self.assertEqual([limit["percent"] for limit in provider["limits"]], [42.0])
+
+
+class HttpIntegrationTests(TempHome):
+    """End-to-end HTTP checks against the real request handler on a local port."""
+
+    def setUp(self):
+        super().setUp()
+        import http.client
+        import threading
+        self.http_client = http.client
+        M.PAIR_ATTEMPTS.clear()
+        M.Config.pairing_key = "test-pairing-key"
+        M.Config.fingerprint = "00:11:22"
+        self.phone_id, self.phone_token = M.register_device("test-phone-1", "Test Phone")
+        self.local_id, self.local_token = M.register_device(M.LOCAL_DEVICE, "This computer")
+        self.httpd = M.ThreadingHTTPServer(("127.0.0.1", 0), M.Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+        M.PAIR_ATTEMPTS.clear()
+        super().tearDown()
+
+    def request(self, method, path, body=None, token=None, headers=None, raw=None):
+        connection = self.http_client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        sent = dict(headers or {})
+        if token is not None:
+            sent["X-Token"] = token
+        payload = raw
+        if body is not None:
+            payload = json.dumps(body).encode()
+            sent.setdefault("Content-Type", "application/json")
+        connection.request(method, path, body=payload, headers=sent)
+        response = connection.getresponse()
+        data = response.read()
+        result = (response.status, dict(response.getheaders()), data)
+        connection.close()
+        return result
+
+    def test_health_is_public_and_closes_the_connection(self):
+        status, headers, data = self.request("GET", "/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(data), {"ok": True})
+        self.assertEqual(headers.get("Connection"), "close")
+
+    def test_missing_or_wrong_token_is_rejected_and_closed(self):
+        for token in (None, "not-a-real-token", ""):
+            status, headers, data = self.request("GET", "/api/bar", token=token)
+            self.assertEqual(status, 401)
+            self.assertEqual(json.loads(data)["error"], "unauthorized")
+            self.assertEqual(headers.get("Connection"), "close")
+
+    def test_valid_token_reaches_the_handler(self):
+        with mock.patch.object(M, "bar_items", return_value=[]):
+            status, _, data = self.request("GET", "/api/bar", token=self.phone_token)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data), {"items": []})
+        status, _, data = self.request("GET", "/api/bar/omarchy.unknown", token=self.phone_token)
+        self.assertEqual(status, 404)
+        self.assertEqual(json.loads(data)["error"], "unknown widget")
+
+    def test_permission_gated_action_is_403_until_the_computer_grants_it(self):
+        status, _, data = self.request("POST", "/api/terminal",
+                                       body={"command": "ls"}, token=self.phone_token)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(data)["error"], "permission required: terminal")
+        self.assertEqual(json.loads(data)["permission"], "terminal")
+
+        # A phone cannot grant itself the permission.
+        status, _, data = self.request("POST", "/api/device/permissions",
+                                       body={"device": self.phone_id, "perm": "terminal", "allow": True},
+                                       token=self.phone_token)
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(data)["error"], "the computer grants permissions")
+
+        status, _, data = self.request("POST", "/api/device/permissions",
+                                       body={"device": self.phone_id, "perm": "terminal", "allow": True},
+                                       token=self.local_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(data)["permissions"]["terminal"])
+
+        with mock.patch.object(M, "launch_terminal", return_value=True) as launch:
+            status, _, data = self.request("POST", "/api/terminal",
+                                           body={"command": "ls"}, token=self.phone_token)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(data), {"ok": True})
+            launch.assert_called_once_with("ls")
+        with mock.patch.object(M, "launch_terminal", return_value=False):
+            status, _, data = self.request("POST", "/api/terminal",
+                                           body={"command": "ls"}, token=self.phone_token)
+            self.assertEqual(status, 503)
+
+        # Revoking takes effect immediately.
+        self.request("POST", "/api/device/permissions",
+                     body={"device": self.phone_id, "perm": "terminal", "allow": False},
+                     token=self.local_token)
+        status, _, _ = self.request("POST", "/api/terminal",
+                                    body={"command": "ls"}, token=self.phone_token)
+        self.assertEqual(status, 403)
+
+    def test_bad_json_and_oversized_body_are_rejected(self):
+        status, _, data = self.request("POST", "/api/clipboard", raw=b"{not json",
+                                       headers={"Content-Type": "application/json"},
+                                       token=self.phone_token)
+        self.assertEqual(status, 400)
+        self.assertEqual(json.loads(data)["error"], "bad JSON")
+
+        status, _, data = self.request("POST", "/api/clipboard",
+                                       headers={"Content-Type": "application/json",
+                                                "Content-Length": str(M.JSON_MAX_BYTES + 1)},
+                                       raw=None, token=self.phone_token)
+        self.assertEqual(status, 413)
+        self.assertEqual(json.loads(data)["error"], "body too large")
+
+    def test_pairing_exchanges_only_the_correct_key_for_a_token(self):
+        status, headers, data = self.request("POST", "/api/pair",
+                                             body={"key": "wrong", "name": "Intruder"})
+        self.assertEqual(status, 401)
+        self.assertEqual(headers.get("Connection"), "close")
+        self.assertNotIn("token", json.loads(data))
+
+        status, _, data = self.request("POST", "/api/pair",
+                                       body={"key": "test-pairing-key", "name": "New Phone"})
+        self.assertEqual(status, 200)
+        reply = json.loads(data)
+        self.assertTrue(reply["ok"])
+        self.assertTrue(reply["token"])
+        self.assertEqual(reply["name"], "New Phone")
+        devices = M.read_devices()
+        self.assertIn(reply["deviceId"], devices)
+        self.assertNotIn("Intruder", [entry.get("name") for entry in devices.values()])
+        with mock.patch.object(M, "bar_items", return_value=[]):
+            status, _, _ = self.request("GET", "/api/bar", token=reply["token"])
+            self.assertEqual(status, 200)
+
+    def test_pairing_attempts_are_rate_limited(self):
+        for _ in range(M.PAIR_MAX_ATTEMPTS):
+            status, _, _ = self.request("POST", "/api/pair", body={"key": "wrong"})
+            self.assertEqual(status, 401)
+        status, headers, data = self.request("POST", "/api/pair",
+                                             body={"key": "test-pairing-key", "name": "Late"})
+        self.assertEqual(status, 429)
+        self.assertEqual(json.loads(data)["error"], "too many pairing attempts")
+        self.assertEqual(headers.get("Connection"), "close")
 
 
 if __name__ == "__main__":
