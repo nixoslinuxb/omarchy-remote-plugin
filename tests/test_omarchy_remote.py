@@ -571,6 +571,25 @@ class AgentTests(TempHome):
         self.assertEqual(data["providers"][1]["name"], "Cursor")
         self.assertEqual(data["providers"][0]["models"][0]["tokens"], 150)
 
+    def test_malformed_usage_numbers_fall_back_instead_of_crashing(self):
+        directory = os.path.join(self.state, "omarchy", "agents", "usage")
+        os.makedirs(directory, exist_ok=True)
+        with open(os.path.join(directory, "codex.json"), "w", encoding="utf-8") as handle:
+            json.dump({"id": "codex", "name": "Codex", "ready": True,
+                       "todayPrompts": "many", "todaySessions": None,
+                       "todayTotalTokens": "x", "activeDays": [1, 2],
+                       "recentDays": [{"date": "2026-12-27", "messageCount": "lots"}],
+                       "limits": [{"label": "5h", "percent": "bad"},
+                                  {"label": "weekly", "percent": 42}]}, handle)
+        data = M.bar_agents()
+        provider = data["providers"][0]
+        self.assertEqual(provider["todayPrompts"], 0)
+        self.assertEqual(provider["todaySessions"], 0)
+        self.assertEqual(provider["todayTokens"], 0)
+        self.assertEqual(provider["activeDays"], 0)
+        self.assertEqual(provider["recent"][0]["messages"], 0)
+        self.assertEqual([limit["percent"] for limit in provider["limits"]], [42.0])
+
 
 if __name__ == "__main__":
     unittest.main()

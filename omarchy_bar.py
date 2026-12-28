@@ -1632,7 +1632,7 @@ def bar_agents():
         recent = []
         for day in data.get("recentDays") or []:
             if isinstance(day, dict) and day.get("date"):
-                recent.append({"date": str(day["date"]), "messages": int(day.get("messageCount") or 0)})
+                recent.append({"date": str(day["date"]), "messages": _as_int(day.get("messageCount"), 0)})
         providers.append({
             "id": str(data.get("id") or filename[:-5]),
             "name": str(data.get("name") or data.get("id") or filename[:-5]),
@@ -1642,10 +1642,10 @@ def bar_agents():
             "statusText": str(data.get("usageStatusText") or ""),
             "authHelp": str(data.get("authHelpText") or ""),
             "tier": str(data.get("tierLabel") or ""),
-            "todayPrompts": int(data.get("todayPrompts") or 0),
-            "todaySessions": int(data.get("todaySessions") or 0),
-            "todayTokens": int(data.get("todayTotalTokens") or 0),
-            "activeDays": int(data.get("activeDays") or 0),
+            "todayPrompts": _as_int(data.get("todayPrompts"), 0),
+            "todaySessions": _as_int(data.get("todaySessions"), 0),
+            "todayTokens": _as_int(data.get("todayTotalTokens"), 0),
+            "activeDays": _as_int(data.get("activeDays"), 0),
             "models": models[:5],
             "recent": recent[-7:],
             "updatedAt": str(data.get("updatedAt") or ""),
