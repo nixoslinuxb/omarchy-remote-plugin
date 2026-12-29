@@ -878,5 +878,216 @@ class HttpIntegrationTests(TempHome):
         self.assertEqual(headers.get("Connection"), "close")
 
 
+class MirrorFlowTests(TempHome):
+    """End-to-end mirror protocol: start, source switch, flip, fast input, stop.
+
+    A fake phone talks to the real request handler over HTTP (including a
+    chunked video upload), so a regression like a camera header sticking after
+    switching back to the screen is caught here instead of on a device.
+    """
+
+    def setUp(self):
+        super().setUp()
+        import http.client
+        import socket as socket_mod
+        import threading
+        self.http_client = http.client
+        self.socket_mod = socket_mod
+        self.threading = threading
+        M.PAIR_ATTEMPTS.clear()
+        M.Config.pairing_key = "test-pairing-key"
+        M.Config.fingerprint = "00:11:22"
+        self.phone_id, self.phone_token = M.register_device("test-phone-1", "Test Phone")
+        self.local_id, self.local_token = M.register_device(M.LOCAL_DEVICE, "This computer")
+        M.MirrorControl.flags.clear()
+        self.reset_mirror()
+        self.httpd = M.ThreadingHTTPServer(("127.0.0.1", 0), M.Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = self.threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.sockets = []
+        # The viewer window is a real subprocess: point it at a tiny script that
+        # just sleeps, instead of the GTK mirror window.
+        viewer = self.write("viewer.py", "import time\ntime.sleep(120)\n")
+        self.patcher = mock.patch.object(M, "MIRROR_VIEW_BIN", viewer)
+        self.patcher.start()
+
+    def tearDown(self):
+        for sock in self.sockets:
+            run_catching = getattr(sock, "close", None)
+            if run_catching:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        self.patcher.stop()
+        self.reset_mirror()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+        M.MirrorControl.flags.clear()
+        M.PAIR_ATTEMPTS.clear()
+        super().tearDown()
+
+    def reset_mirror(self):
+        m = M.MIRROR
+        viewer = m.viewer
+        try:
+            m.stop(quiet=True)
+        except (OSError, ValueError):
+            pass
+        if viewer is not None:
+            try:
+                viewer.wait(timeout=2)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        m.generation += 0
+        m.drain("video")
+        m.drain("audio")
+        m.drain("input")
+        m.info = {}
+        m.stats = {}
+        m.codec = "auto"
+        m.source = "screen"
+        m.target = ""
+        m.owner = ""
+        m.viewer = None
+        m.fast = {"enabled": False, "ready": False, "port": M.MIRROR_FAST_PORT,
+                  "token": "", "serial": "", "error": ""}
+
+    def request(self, method, path, body=None, token=None):
+        connection = self.http_client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        payload = None
+        if token is not None:
+            headers["X-Token"] = token
+        if body is not None:
+            payload = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=payload, headers=headers)
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response.status, data
+
+    def upload_video(self, header, payload=b"\x00\x00\x00\x01data"):
+        """Opens a chunked video upload as the phone would, and keeps it open."""
+        sock = self.socket_mod.create_connection(("127.0.0.1", self.port), timeout=5)
+        self.sockets.append(sock)
+        request = (
+            "POST /api/mirror/video HTTP/1.1\r\n"
+            "Host: 127.0.0.1\r\n"
+            f"X-Token: {self.phone_token}\r\n"
+            "Transfer-Encoding: chunked\r\n"
+            "Content-Type: video/h264\r\n\r\n"
+        ).encode()
+        data = json.dumps(header).encode() + b"\n" + payload
+        chunk = b"%x\r\n" % len(data) + data + b"\r\n"
+        sock.sendall(request + chunk)
+        return sock
+
+    def wait_for(self, predicate, timeout=3.0):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
+
+    def test_source_switch_and_flip_keep_the_stream_header_honest(self):
+        status, data = self.request("POST", "/api/mirror",
+                                    {"action": "start", "source": "camera",
+                                     "codec": "hevc", "device": self.phone_id},
+                                    token=self.local_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(json.loads(data)["ok"])
+        self.assertEqual(M.MIRROR.target, self.phone_id)
+        self.assertEqual(M.MIRROR.codec, "hevc")
+
+        camera = self.upload_video({"w": 1728, "h": 1728, "codec": "hevc",
+                                    "camera": True, "rotation": 90, "mirror": False})
+        self.assertTrue(self.wait_for(lambda: M.MIRROR.info.get("camera") is True))
+        status, data = self.request("GET", "/api/state", token=self.phone_token)
+        phone_mirror = json.loads(data)["mirror"]
+        self.assertEqual(phone_mirror["info"]["rotation"], 90)
+        self.assertTrue(phone_mirror["info"]["camera"])
+
+        # Flip the camera: the phone is asked for it through the input stream.
+        status, data = self.request("POST", "/api/mirror", {"action": "flip"},
+                                    token=self.local_token)
+        self.assertEqual(status, 200)
+        event = json.loads(M.MIRROR.input.get(timeout=1))
+        self.assertEqual(event, {"t": "flip"})
+        # A phone cannot flip the camera itself.
+        status, _ = self.request("POST", "/api/mirror", {"action": "flip"},
+                                 token=self.phone_token)
+        self.assertEqual(status, 403)
+
+        # Switch back to the screen: the camera header must vanish for both.
+        status, data = self.request("POST", "/api/mirror", {"action": "source", "source": "screen"},
+                                    token=self.local_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(M.MIRROR.source, "screen")
+        self.assertEqual(M.MIRROR.target, self.phone_id)
+        status, data = self.request("GET", "/api/state", token=self.phone_token)
+        self.assertEqual(json.loads(data)["mirror"]["info"], {})
+        self.assertEqual(M.MIRROR.state()["info"], {})
+        camera.close()
+        screen = self.upload_video({"w": 718, "h": 1600, "codec": "hevc"})
+        self.assertTrue(self.wait_for(
+            lambda: M.MIRROR.info.get("w") == 718 and M.MIRROR.info.get("camera") is False))
+        status, data = self.request("GET", "/api/state", token=self.phone_token)
+        phone_mirror = json.loads(data)["mirror"]
+        self.assertEqual(phone_mirror["info"]["w"], 718)
+        self.assertEqual(phone_mirror["info"]["rotation"], 0)
+        self.assertFalse(phone_mirror["info"]["camera"])
+
+        status, _ = self.request("POST", "/api/mirror", {"action": "stop"},
+                                 token=self.local_token)
+        self.assertEqual(status, 200)
+        self.assertFalse(M.MIRROR.requested)
+        screen.close()
+
+    def test_fast_input_is_reported_per_phone_and_visible_in_state(self):
+        self.request("POST", "/api/mirror",
+                     {"action": "start", "source": "screen", "device": self.phone_id},
+                     token=self.local_token)
+        self.upload_video({"w": 718, "h": 1600, "codec": "hevc"})
+        self.assertTrue(self.wait_for(lambda: M.MIRROR.info.get("w") == 718))
+
+        # The computer side enables fast input; on a machine without a matching
+        # adb device the request is refused with a reason instead of hanging.
+        with mock.patch.object(M.shutil, "which", return_value=None):
+            status, data = self.request("POST", "/api/mirror",
+                                        {"action": "fastinput", "enable": True},
+                                        token=self.local_token)
+            self.assertEqual(status, 409)
+            self.assertIn("adb", json.loads(data)["error"])
+        # Only the local client may enable it.
+        status, _ = self.request("POST", "/api/mirror",
+                                 {"action": "fastinput", "enable": True},
+                                 token=self.phone_token)
+        self.assertEqual(status, 403)
+
+        # Simulate an enabled helper: the phone reports its socket connected.
+        M.MIRROR.fast.update({"enabled": True, "ready": False,
+                              "token": "abcdef", "port": 27183})
+        status, data = self.request("POST", "/api/mirror",
+                                    {"action": "control", "available": True, "fastInput": True},
+                                    token=self.phone_token)
+        self.assertEqual(status, 200)
+        mirror = M.MIRROR.state(self.phone_id)
+        self.assertTrue(mirror["control"])
+        self.assertTrue(mirror["fastInput"]["enabled"])
+        self.assertTrue(mirror["fastInput"]["ready"])
+        self.assertEqual(mirror["fastInput"]["port"], 27183)
+        self.assertEqual(mirror["fastInput"]["token"], "abcdef")
+        # A different phone does not inherit the owner's fast-input readiness.
+        other = M.MIRROR.state("someone-else")
+        self.assertFalse(other["fastInput"]["ready"])
+        self.assertEqual(other["fastInput"]["token"], "abcdef")
+
+
 if __name__ == "__main__":
     unittest.main()

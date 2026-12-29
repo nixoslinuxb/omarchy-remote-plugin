@@ -36,6 +36,7 @@ RUNTIME = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"), "omarchy-remot
 STATE_FILE = os.path.join(RUNTIME, "state.json")
 TOKEN_FILE = os.path.join(RUNTIME, "token")
 LOG_FILE = os.path.join(RUNTIME, "mirror-view.log")
+METRICS_FILE = os.path.join(RUNTIME, "mirror-metrics.json")
 TITLE = "Phone Mirror"
 
 # Decode width. The phone's own resolution is far larger than the window, and a
@@ -222,6 +223,71 @@ def stream_info():
         return {}
 
 
+def mirror_state():
+    """The full mirror state object (source, fast input, metrics, ...)."""
+    try:
+        connection, token = local_connection(timeout=5)
+        connection.request("GET", "/api/state", headers={"X-Token": token})
+        response = connection.getresponse()
+        body = json.loads(response.read() or b"{}")
+        connection.close()
+        mirror = body.get("mirror") or {}
+        return mirror if isinstance(mirror, dict) else {}
+    except (OSError, ValueError, http.client.HTTPException):
+        return {}
+
+
+# HID keyboard usage codes (USB HID spec, keyboard page 0x07) for the keys the
+# fast-input helper sends to Android as a real keyboard.
+HID_NAMED = {
+    "Return": 0x28, "KP_Enter": 0x58, "Escape": 0x29, "BackSpace": 0x2A,
+    "Tab": 0x2B, "ISO_Left_Tab": 0x2B, "space": 0x2C, "minus": 0x2D,
+    "equal": 0x2E, "bracketleft": 0x2F, "bracketright": 0x30, "backslash": 0x31,
+    "semicolon": 0x33, "apostrophe": 0x34, "grave": 0x35, "comma": 0x36,
+    "period": 0x37, "slash": 0x38, "Caps_Lock": 0x39,
+    "F1": 0x3A, "F2": 0x3B, "F3": 0x3C, "F4": 0x3D, "F5": 0x3E, "F6": 0x3F,
+    "F7": 0x40, "F8": 0x41, "F9": 0x42, "F10": 0x43, "F11": 0x44, "F12": 0x45,
+    "Insert": 0x49, "Home": 0x4A, "Page_Up": 0x4B, "Delete": 0x4C, "End": 0x4D,
+    "Page_Down": 0x4E, "Right": 0x4F, "Left": 0x50, "Down": 0x51, "Up": 0x52,
+    "KP_1": 0x59, "KP_2": 0x5A, "KP_3": 0x5B, "KP_4": 0x5C, "KP_5": 0x5D,
+    "KP_6": 0x5E, "KP_7": 0x5F, "KP_8": 0x60, "KP_9": 0x61, "KP_0": 0x62,
+    "KP_Decimal": 0x63, "Menu": 0x65,
+}
+HID_MODIFIERS = {
+    "Shift_L": 0x02, "Shift_R": 0x02, "Control_L": 0x01, "Control_R": 0x01,
+    "Alt_L": 0x04, "Alt_R": 0x04, "Super_L": 0x08, "Super_R": 0x08,
+    "Meta_L": 0x08, "Meta_R": 0x08,
+}
+HID_SHIFTED = {
+    "!": "1", "@": "2", "#": "3", "$": "4", "%": "5", "^": "6", "&": "7",
+    "*": "8", "(": "9", ")": "0", "_": "minus", "+": "equal", "{": "bracketleft",
+    "}": "bracketright", "|": "backslash", ":": "semicolon", '"': "apostrophe",
+    "~": "grave", "<": "comma", ">": "period", "?": "slash",
+}
+
+
+def hid_usage(name, keyval):
+    """HID usage for a key press, or (None, modifier bit) for a modifier."""
+    if name in HID_MODIFIERS:
+        return None, HID_MODIFIERS[name]
+    if name in HID_NAMED:
+        return HID_NAMED[name], 0
+    text = Gdk.keyval_to_unicode(keyval)
+    if not text:
+        return None, 0
+    char = chr(text)
+    char = HID_SHIFTED.get(char, char)
+    if len(char) == 1:
+        lower = char.lower()
+        if "a" <= lower <= "z":
+            return 0x04 + (ord(lower) - ord("a")), 0
+        if "1" <= char <= "9":
+            return 0x1E + (ord(char) - ord("1")), 0
+        if char == "0":
+            return 0x27, 0
+    return None, 0
+
+
 def mirror_owner():
     """Device id of the phone this mirror session belongs to, or ""."""
     try:
@@ -363,6 +429,26 @@ class InputSender:
                         pending = nxt
                         break
                 event = {"t": "text", "v": "".join(parts)}
+            # Relative mouse movement is coalesced the same way: a quick drag
+            # becomes one delta instead of one round trip per motion event.
+            elif event.get("t") == "mmove":
+                dx = float(event.get("dx", 0.0))
+                dy = float(event.get("dy", 0.0))
+                while True:
+                    try:
+                        nxt = self.queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        self.queue.put(None)
+                        break
+                    if nxt.get("t") == "mmove":
+                        dx += float(nxt.get("dx", 0.0))
+                        dy += float(nxt.get("dy", 0.0))
+                    else:
+                        pending = nxt
+                        break
+                event = {"t": "mmove", "dx": round(dx, 2), "dy": round(dy, 2)}
             for _ in range(2):
                 try:
                     if connection is None:
@@ -983,6 +1069,18 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.fps_now = 0.0
         self.fps_window = time.monotonic()
         self.hud_next = 0.0
+        # Optional fast input (virtual HID mouse + keyboard): when the helper
+        # is ready the window forwards relative moves, hover, wheel and raw HID
+        # keys instead of absolute taps through the accessibility service.
+        self.fast_enabled = False
+        self.fast_ready = False
+        self.fast_poll_at = 0.0
+        self.warp_at = 0.0
+        self.motion_from = None
+        self.pressed_button = 0
+        self.hid_mods = 0
+        self.hid_keys = []
+        self.metrics_at = 0.0
         # A phone-shaped window: the real aspect ratio arrives with the first
         # capture report, so start with a common 9:19.5.
         self.device_size = (1080, 2340)
@@ -1107,14 +1205,30 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.camera_button.set_tooltip_text("Mirror the phone's camera")
         self.camera_button.connect("clicked", lambda _b: self._select_source("camera"))
 
+        self.flip_button = Gtk.Button(label="Flip")
+        self.flip_button.add_css_class("source-button")
+        self.flip_button.set_tooltip_text("Switch between the back and front camera")
+        self.flip_button.connect("clicked", lambda _b: self._flip_camera())
+        if not self.camera_mode:
+            self.flip_button.set_visible(False)
+
         self.power_button = Gtk.Button(label="Screen off")
         self.power_button.add_css_class("source-button")
         self.power_button.set_tooltip_text(
             "Turn the phone's display off while mirroring (Ctrl+O)")
         self.power_button.connect("clicked", lambda _b: self._toggle_screen_off())
 
+        self.fast_button = Gtk.Button(label="Fast")
+        self.fast_button.add_css_class("source-button")
+        self.fast_button.set_tooltip_text(
+            "Relative mouse, hover, wheel and a real keyboard. "
+            "Needs adb access to the phone (wireless debugging).")
+        self.fast_button.connect("clicked", lambda _b: self._toggle_fast_input())
+
         group.append(self.screen_button)
         group.append(self.camera_button)
+        group.append(self.flip_button)
+        group.append(self.fast_button)
         group.append(self.power_button)
         overlay.add_overlay(group)
         self._mark_source()
@@ -1168,6 +1282,7 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
         key = Gtk.EventControllerKey()
         key.connect("key-pressed", self._on_key)
+        key.connect("key-released", self._on_key_released)
         self.add_controller(key)
 
         self.connect("close-request", self._on_close)
@@ -1215,6 +1330,8 @@ class MirrorWindow(Gtk.ApplicationWindow):
     def _mark_source(self):
         """Highlight the source that is actually on screen."""
         current = "camera" if self.camera_mode else "screen"
+        if hasattr(self, "flip_button"):
+            self.flip_button.set_visible(self.camera_mode)
         for name, button in (("screen", self.screen_button),
                             ("camera", self.camera_button)):
             if name == current:
@@ -1421,6 +1538,124 @@ class MirrorWindow(Gtk.ApplicationWindow):
     def _on_tick(self, _widget, _clock):
         return self._tick()
 
+    def _flip_camera(self):
+        if self.view_only or not self.camera_mode:
+            return
+        def run():
+            if not mirror_command({"action": "flip"}):
+                GLib.idle_add(self._toast, "Could not flip the camera")
+        threading.Thread(target=run, daemon=True).start()
+
+    def _toggle_fast_input(self):
+        if self.view_only:
+            return
+        enable = not self.fast_enabled
+        def run():
+            try:
+                connection, token = local_connection(timeout=20)
+                connection.request(
+                    "POST", "/api/mirror",
+                    body=json.dumps({"action": "fastinput", "enable": enable}),
+                    headers={"X-Token": token, "Content-Type": "application/json"})
+                reply = json.loads(connection.getresponse().read() or b"{}")
+                connection.close()
+            except (OSError, ValueError, http.client.HTTPException) as error:
+                GLib.idle_add(self._toast, f"Fast input failed: {error}")
+                return
+            if reply.get("ok"):
+                GLib.idle_add(self._toast,
+                              "Fast input: waiting for the phone…" if enable
+                              else "Fast input off")
+            else:
+                GLib.idle_add(self._toast,
+                              "Fast input unavailable: " +
+                              str(reply.get("error") or "unknown error"))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _window_origin(self):
+        """Screen position and size of this window, from hyprctl."""
+        candidates = [os.environ.get("XDG_RUNTIME_DIR", ""),
+                      f"/run/user/{os.getuid()}"]
+        pid = os.getpid()
+        for runtime in candidates:
+            env = dict(os.environ)
+            if runtime:
+                env["XDG_RUNTIME_DIR"] = runtime
+            try:
+                result = subprocess.run(["hyprctl", "clients", "-j"],
+                                        capture_output=True, text=True,
+                                        timeout=3, env=env)
+                for client in json.loads(result.stdout or "[]"):
+                    if client.get("pid") == pid:
+                        at = client.get("at") or [0, 0]
+                        size = client.get("size") or [0, 0]
+                        return int(at[0]), int(at[1]), int(size[0]), int(size[1])
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue
+        return None
+
+    def _warp_to_center(self):
+        """Put the real cursor back at the window centre (fast input).
+
+        Relative movement keeps working while the pointer is over the window;
+        when it reaches an edge the pointer is warped back to the centre so a
+        long move never stops at the window border.
+        """
+        now = time.monotonic()
+        if now - getattr(self, "warp_at", 0.0) < 0.12:
+            return
+        self.warp_at = now
+        geometry = self._window_origin()
+        if geometry is None:
+            return
+        at_x, at_y, width, height = geometry
+        cx, cy = width // 2, height // 2
+        def run():
+            candidates = [os.environ.get("XDG_RUNTIME_DIR", ""),
+                          f"/run/user/{os.getuid()}"]
+            for runtime in candidates:
+                env = dict(os.environ)
+                if runtime:
+                    env["XDG_RUNTIME_DIR"] = runtime
+                try:
+                    out = subprocess.run(
+                        ["hyprctl", "dispatch",
+                         f'hl.dsp.cursor.move({{ x = {at_x + cx}, y = {at_y + cy} }})'],
+                        capture_output=True, text=True, timeout=3, env=env)
+                    if "Couldn't connect" not in (out.stdout + out.stderr):
+                        break
+                except (OSError, subprocess.SubprocessError):
+                    continue
+        threading.Thread(target=run, daemon=True).start()
+        self.motion_from = (float(cx), float(cy))
+
+    def _poll_mirror_state(self, now):
+        if now < self.fast_poll_at:
+            return
+        self.fast_poll_at = now + 1.0
+
+        def work():
+            state = mirror_state()
+            fast = state.get("fastInput") or {}
+            enabled = bool(fast.get("enabled"))
+            ready = bool(fast.get("ready"))
+            GLib.idle_add(self._apply_fast_state, enabled, ready)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_fast_state(self, enabled, ready):
+        was_ready = self.fast_ready
+        self.fast_enabled = enabled
+        self.fast_ready = ready and not self.view_only
+        if self.fast_button.get_label() != ("Fast ✓" if enabled else "Fast"):
+            self.fast_button.set_label("Fast ✓" if enabled else "Fast")
+        if self.fast_ready and not was_ready:
+            self.motion_from = None
+            self.hid_mods = 0
+            self.hid_keys = []
+            self._toast("Fast input ready: mouse and keyboard are a real HID device")
+        return False
+
     def _toggle_screen_off(self):
         if self.view_only:
             return
@@ -1452,11 +1687,32 @@ class MirrorWindow(Gtk.ApplicationWindow):
         parts = [f"{self.fps_now:.0f} fps"]
         if self.latency_ms is not None and now - self.latency_at < 5.0:
             parts.append(f"{(self.latency_ms + 0.5):.0f} ms")
-        self.hud.set_label(" · ".join(parts))
+        if self.fast_ready:
+            self.hud.set_label(" · ".join(parts) + " · fast")
+        else:
+            self.hud.set_label(" · ".join(parts))
         if not self.hud.get_visible():
             self.hud.set_visible(True)
+        if now >= self.metrics_at:
+            self.metrics_at = now + 0.5
+            payload = {
+                "fps": round(self.fps_now, 1),
+                "latency_ms": (round(self.latency_ms + 2.0, 1)
+                               if (self.latency_ms is not None and
+                                   now - self.latency_at < 5.0) else None),
+                "fastInput": bool(self.fast_ready),
+                "updated": int(time.time()),
+            }
+            try:
+                tmp = METRICS_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as handle:
+                    json.dump(payload, handle)
+                os.replace(tmp, METRICS_FILE)
+            except OSError:
+                pass
 
     def _tick(self):
+        self._poll_mirror_state(time.monotonic())
         out_w, out_h = self.stream.size
         if out_w > 0 and out_h > 0:
             newest = None
@@ -1484,8 +1740,38 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
     # -- input ------------------------------------------------------------
 
+    def _fast_scale(self):
+        """Window pixels -> phone pixels for relative mouse movement."""
+        rect = self._draw_rect()
+        width, height = self.device_size
+        if rect is None or width <= 0 or height <= 0:
+            return 1.0, 1.0
+        _ox, _oy, draw_w, draw_h = rect
+        return (width / max(1.0, draw_w), height / max(1.0, draw_h))
+
     def _on_motion(self, _controller, x, y):
         self.last_at = (x, y)
+        if self.fast_ready and not self.view_only:
+            if self.motion_from is None:
+                self.motion_from = (x, y)
+                return
+            dx = x - self.motion_from[0]
+            dy = y - self.motion_from[1]
+            self.motion_from = (x, y)
+            if dx or dy:
+                sx, sy = self._fast_scale()
+                self._send({"t": "mmove", "dx": round(dx * sx, 2),
+                            "dy": round(dy * sy, 2)})
+            # Near the border: warp the real pointer to the centre so the next
+            # relative move has room again (the reference point moves with it).
+            rect = self._draw_rect()
+            if rect is not None:
+                ox, oy, draw_w, draw_h = rect
+                margin = 56
+                if (x < ox + margin or x > ox + draw_w - margin or
+                        y < oy + margin or y > oy + draw_h - margin):
+                    self._warp_to_center()
+            return
         # Moving past the tap slop means this press is a drag, not a long press.
         if self.pressed and not self.longpress_sent:
             if abs(x - self.press_at[0]) + abs(y - self.press_at[1]) > 12:
@@ -1515,6 +1801,13 @@ class MirrorWindow(Gtk.ApplicationWindow):
         if self.view_only:
             return
         button = gesture.get_current_button()
+        if self.fast_ready:
+            names = {1: "l", 3: "r", 2: "m", 8: "b", 9: "f"}
+            name = names.get(button)
+            if name:
+                self.pressed_button = button
+                self._send({"t": "mbtn", "b": name, "down": True})
+            return
         # Like scrcpy: right click is Back, middle click is Home.
         if button == 3:
             self._send({"t": "key", "v": "back"})
@@ -1535,7 +1828,17 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.longpress_source = GLib.timeout_add(520, self._longpress_fired, x, y)
 
     def _on_released(self, _gesture, _n, x, y):
-        if self.view_only or not self.pressed:
+        if self.view_only:
+            return
+        if self.fast_ready:
+            button = self.pressed_button or 1
+            self.pressed_button = 0
+            names = {1: "l", 3: "r", 2: "m", 8: "b", 9: "f"}
+            name = names.get(button)
+            if name:
+                self._send({"t": "mbtn", "b": name, "down": False})
+            return
+        if not self.pressed:
             return
         self.pressed = False
         self._cancel_longpress()
@@ -1564,6 +1867,12 @@ class MirrorWindow(Gtk.ApplicationWindow):
     def _on_scroll(self, _controller, _dx, dy):
         if self.view_only:
             return
+        if self.fast_ready:
+            steps = int(round(-dy))
+            if steps == 0:
+                steps = -1 if dy > 0 else 1
+            self._send({"t": "wheel", "dy": max(-10, min(10, steps))})
+            return True
         point = self._normalize(*self.last_at)
         if point is None:
             return
@@ -1593,6 +1902,19 @@ class MirrorWindow(Gtk.ApplicationWindow):
             return True
         if self.view_only:
             return False
+        if self.fast_ready:
+            usage, mod = hid_usage(name, keyval)
+            if mod:
+                self.hid_mods |= mod
+                self._send_hid()
+                self.last_key_was_mod = mod
+                return True
+            if usage is None:
+                return False
+            if usage not in self.hid_keys and len(self.hid_keys) < 6:
+                self.hid_keys.append(usage)
+            self._send_hid()
+            return True
         if ctrl and not alt:
             shortcuts = {"c": "copy", "x": "cut", "v": "paste", "a": "selectall"}
             action = shortcuts.get(name.lower())
@@ -1629,6 +1951,25 @@ class MirrorWindow(Gtk.ApplicationWindow):
             if char.isprintable() and char not in "\r\n\t":
                 self._send({"t": "text", "v": char})
                 return True
+        return False
+
+    def _send_hid(self):
+        self._send({"t": "hid", "mods": self.hid_mods,
+                    "keys": list(self.hid_keys)})
+
+    def _on_key_released(self, _controller, keyval, _keycode, _state):
+        if not self.fast_ready or self.view_only:
+            return False
+        name = Gdk.keyval_name(keyval) or ""
+        if name in HID_MODIFIERS:
+            self.hid_mods &= ~HID_MODIFIERS[name]
+            self._send_hid()
+            return True
+        usage, _mod = hid_usage(name, keyval)
+        if usage is not None and usage in self.hid_keys:
+            self.hid_keys.remove(usage)
+            self._send_hid()
+            return True
         return False
 
 

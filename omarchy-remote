@@ -100,6 +100,11 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 # interrupted or malformed stream cannot allocate or hold a worker forever.
 MIRROR_MAX_CHUNK = 2 * 1024 * 1024
 MIRROR_IDLE_TIMEOUT = 15
+# Optional fast input: a tiny helper (tools/omarchy-uhid.dex) started over adb
+# in the shell user creates a virtual HID mouse + keyboard and listens on the
+# phone's loopback; the phone app connects to it with a one-time token.
+MIRROR_FAST_PORT = 27183
+MIRROR_METRICS_FILE = os.path.join(RUNTIME, "mirror-metrics.json")
 
 
 # --------------------------------------------------------------------------
@@ -1325,6 +1330,11 @@ class MirrorSession:
         self.bitrate = 16_000_000
         # Decode width the window should ask ffmpeg for.
         self.scale = 720
+        # Requested video codec: auto/hevc/h264/av1.
+        self.codec = "auto"
+        # Optional fast input helper state (virtual HID mouse + keyboard).
+        self.fast = {"enabled": False, "ready": False, "port": MIRROR_FAST_PORT,
+                     "token": "", "serial": "", "error": ""}
         self.info = {}
         self.lock = threading.Lock()
         # Bumped on every start/stop. A reader that was blocked when the
@@ -1360,13 +1370,17 @@ class MirrorSession:
         return {"fps": self.fps, "bitrate": self.bitrate, "scale": self.scale}
 
     def start(self, view_only=False, source="screen", fps=None, bitrate=None,
-              scale=None, device=""):
+              scale=None, device="", codec=None):
         with self.lock:
             if self.requested and self.viewer and self.viewer.poll() is None:
                 return True
             self.view_only = view_only
             self.source = "camera" if source == "camera" else "screen"
             self.target = str(device or "")
+            if codec is not None:
+                choice = str(codec or "auto").lower()
+                self.codec = choice if choice in ("auto", "hevc", "h264", "av1") else "auto"
+            self.fast["ready"] = False
             self.owner = ""
             try:
                 if fps:
@@ -1450,6 +1464,7 @@ class MirrorSession:
                           device=self.target)
 
     def stop(self, quiet=False):
+        serial = ""
         with self.lock:
             self.requested = False
             self.streaming = False
@@ -1458,6 +1473,12 @@ class MirrorSession:
             self.clipboard = {"id": 0, "text": ""}
             self.generation += 1
             viewer, self.viewer = self.viewer, None
+            if self.fast.get("enabled") or self.fast.get("serial"):
+                serial = self.fast.get("serial") or ""
+                self.fast.update({"enabled": False, "ready": False, "token": "",
+                                  "serial": "", "error": ""})
+        if serial:
+            threading.Thread(target=self._fast_stop, args=(serial,), daemon=True).start()
         if viewer is not None and viewer.poll() is None:
             try:
                 viewer.terminate()
@@ -1465,6 +1486,92 @@ class MirrorSession:
                 pass
         if not quiet:
             touch_client()
+
+    # -- optional fast input (virtual HID mouse + keyboard) ------------------
+
+    @staticmethod
+    def _fast_stop(serial, quiet=False):
+        """Stops the helper on the phone (by pid file; only ours)."""
+        adb = shutil.which("adb")
+        if not adb or not serial:
+            return
+        try:
+            subprocess.run([adb, "-s", serial, "shell",
+                            "kill $(cat /data/local/tmp/omarchy-uhid.pid 2>/dev/null) 2>/dev/null"],
+                           capture_output=True, text=True, timeout=8)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def set_fast_input(self, enable):
+        """Starts/stops the UHID helper on the phone over adb.
+
+        Returns (ok, error). The phone picks the port and one-time token from
+        /api/state on its next poll and connects to 127.0.0.1 itself.
+        """
+        if not enable:
+            with self.lock:
+                serial = self.fast.get("serial") or ""
+                self.fast.update({"enabled": False, "ready": False, "token": "",
+                                  "serial": "", "error": ""})
+            if serial:
+                threading.Thread(target=self._fast_stop, args=(serial,), daemon=True).start()
+            return True, ""
+        with self.lock:
+            if not self.requested:
+                return False, "no mirror session"
+            target = self.target or self.owner
+        name = next((d["name"] for d in phone_devices() if d["id"] == target), "")
+        adb = shutil.which("adb")
+        if not adb:
+            return False, "adb is not installed on this computer"
+        serial = _adb_serial_for(name)
+        if not serial:
+            return False, "no adb device matches this phone (enable wireless debugging)"
+        dex = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tools",
+                           "omarchy-uhid.dex")
+        if not os.path.isfile(dex):
+            return False, "fast input helper is missing"
+        token = secrets.token_hex(8)
+        try:
+            push = subprocess.run(
+                [adb, "-s", serial, "push", dex, "/data/local/tmp/omarchy-uhid.dex"],
+                capture_output=True, text=True, timeout=20)
+            if push.returncode != 0:
+                return False, "adb push failed"
+            self._fast_stop(serial, quiet=True)
+            command = (
+                "kill $(cat /data/local/tmp/omarchy-uhid.pid 2>/dev/null) 2>/dev/null; "
+                "rm -f /data/local/tmp/omarchy-uhid.pid; "
+                "(CLASSPATH=/data/local/tmp/omarchy-uhid.dex app_process /system/bin UhidServer "
+                f"--listen {MIRROR_FAST_PORT} --token {token} "
+                "> /data/local/tmp/omarchy-uhid.log 2>&1 & "
+                "echo $! > /data/local/tmp/omarchy-uhid.pid) </dev/null >/dev/null 2>&1; "
+                "sleep 0.6; cat /data/local/tmp/omarchy-uhid.pid"
+            )
+            launch = subprocess.run([adb, "-s", serial, "shell", command],
+                                    capture_output=True, text=True, timeout=20)
+            if launch.returncode != 0 or "READY" not in (
+                    self._fast_log(serial) or ""):
+                return False, "could not start the fast input helper"
+        except (OSError, subprocess.SubprocessError):
+            return False, "adb failed"
+        with self.lock:
+            self.fast.update({"enabled": True, "ready": False, "port": MIRROR_FAST_PORT,
+                              "token": token, "serial": serial, "error": ""})
+        return True, ""
+
+    @staticmethod
+    def _fast_log(serial):
+        adb = shutil.which("adb")
+        if not adb or not serial:
+            return ""
+        try:
+            result = subprocess.run(
+                [adb, "-s", serial, "shell", "cat /data/local/tmp/omarchy-uhid.log"],
+                capture_output=True, text=True, timeout=6)
+            return result.stdout or ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
 
     def push_video(self, data):
         """Hand a chunk to the viewer, waiting until there is room for it.
@@ -1630,16 +1737,72 @@ class MirrorSession:
                 "fps": self.fps,
                 "bitrate": self.bitrate,
                 "scale": self.scale,
+                "codec": self.codec,
                 "target": self.target,
                 "owner": self.owner,
                 "videoEpoch": self.video_epoch,
                 "audioEpoch": self.audio_epoch,
                 "stats": self.stats,
+                "metrics": _mirror_metrics(),
+                "fastInput": {
+                    "enabled": bool(self.fast.get("enabled")),
+                    "ready": bool(self.fast.get("enabled") and MirrorControl.fast(
+                        device_id if device_id is not None
+                        else (self.owner or self.target))),
+                    "port": int(self.fast.get("port") or MIRROR_FAST_PORT),
+                    "token": self.fast.get("token", "") if self.fast.get("enabled") else "",
+                    "error": self.fast.get("error", ""),
+                },
                 # Per phone: each phone is told about its own accessibility
                 # service, not the flag of whichever phone owns the session.
                 "control": MirrorControl.available(
                     device_id if device_id is not None
                     else (self.owner or self.target))}
+
+
+def _mirror_metrics():
+    """Latest fps/latency numbers the mirror viewer wrote, or {}."""
+    try:
+        with open(MIRROR_METRICS_FILE, encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _adb_serial_for(device_name):
+    """The adb serial of the paired phone, matched by its model name.
+
+    `adb devices -l` reports `model:<ro.product.model>`; the app pairs under
+    that same name. OMARCHY_ADB_SERIAL overrides the lookup.
+    """
+    adb = shutil.which("adb")
+    if not adb:
+        return ""
+    override = os.environ.get("OMARCHY_ADB_SERIAL") or ""
+    try:
+        result = subprocess.run([adb, "devices", "-l"], capture_output=True,
+                                text=True, timeout=6)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    devices = []
+    for line in (result.stdout or "").splitlines():
+        parts = line.split()
+        if len(parts) < 2 or parts[1] != "device":
+            continue
+        model = ""
+        for token in parts[2:]:
+            if token.startswith("model:"):
+                model = token[len("model:"):]
+        devices.append((parts[0], model))
+    if override:
+        return override if any(serial == override for serial, _ in devices) else ""
+    wanted = (device_name or "").strip().lower()
+    if wanted:
+        for serial, model in devices:
+            if model.lower() == wanted:
+                return serial
+    return devices[0][0] if len(devices) == 1 else ""
 
 
 class MirrorControl:
@@ -1653,16 +1816,28 @@ class MirrorControl:
     lock = threading.Lock()
 
     @classmethod
-    def set(cls, device_id, value):
+    def set(cls, device_id, value, fast=None):
+        key = device_id or ""
         with cls.lock:
-            cls.flags[device_id or ""] = bool(value)
+            entry = dict(cls.flags.get(key) or {"control": False, "fast": False})
+            entry["control"] = bool(value)
+            if fast is not None:
+                entry["fast"] = bool(fast)
+            cls.flags[key] = entry
 
     @classmethod
     def available(cls, device_id=None):
         with cls.lock:
             if device_id is None:
-                return any(cls.flags.values())
-            return cls.flags.get(device_id or "", False)
+                return any(entry.get("control") for entry in cls.flags.values())
+            return bool((cls.flags.get(device_id or "") or {}).get("control"))
+
+    @classmethod
+    def fast(cls, device_id=None):
+        with cls.lock:
+            if device_id is None:
+                return any(entry.get("fast") for entry in cls.flags.values())
+            return bool((cls.flags.get(device_id or "") or {}).get("fast"))
 
 
 MIRROR = MirrorSession()
@@ -5364,7 +5539,8 @@ class Handler(BaseHTTPRequestHandler):
                                   fps=body.get("fps"),
                                   bitrate=body.get("bitrate"),
                                   scale=body.get("scale"),
-                                  device=str(body.get("device") or ""))
+                                  device=str(body.get("device") or ""),
+                                  codec=body.get("codec"))
                 return self._send(200 if ok else 500, {"ok": ok, "mirror": MIRROR.state()})
             if action == "source":
                 ok = MIRROR.switch_source(str(body.get("source") or "screen"),
@@ -5383,13 +5559,30 @@ class Handler(BaseHTTPRequestHandler):
                 # next scheduled one.
                 MIRROR.push_input({"t": "keyframe"})
                 return self._send(200, {"ok": True})
+            if action == "flip":
+                # Switch the camera mirror between the back and front camera.
+                if self.device != LOCAL_DEVICE:
+                    return self._send(403, {"error": "viewer only"})
+                MIRROR.push_input({"t": "flip"})
+                return self._send(200, {"ok": True})
+            if action == "fastinput":
+                # Optional virtual HID mouse/keyboard helper, started over adb.
+                if self.device != LOCAL_DEVICE:
+                    return self._send(403, {"error": "viewer only"})
+                ok, error = MIRROR.set_fast_input(bool(body.get("enable")))
+                reply = {"ok": ok, "mirror": MIRROR.state()}
+                if error:
+                    reply["error"] = error
+                return self._send(200 if ok else 409, reply)
             if action == "control":
-                # The phone reports whether its accessibility service is on.
-                # Only the phone the session is aimed at may speak for it.
+                # The phone reports whether its accessibility service is on and
+                # whether its fast-input helper socket is connected. Only the
+                # phone the session is aimed at may speak for it.
                 if not (MIRROR.target in ("", self.device)
                         and MIRROR.owner in ("", self.device)):
                     return self._send(403, {"error": "not this device's mirror"})
-                MirrorControl.set(self.device, body.get("available"))
+                MirrorControl.set(self.device, body.get("available"),
+                                  body.get("fastInput"))
                 return self._send(200, {"ok": True})
             return self._send(400, {"error": "unknown action"})
 
