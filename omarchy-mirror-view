@@ -663,9 +663,10 @@ RECORD_ARMED = threading.Event()
 class Stream:
     """One phone stream: header, ffmpeg, decoded frames."""
 
-    def __init__(self):
+    def __init__(self, camera=False):
         self.frames = queue.Queue(maxsize=2)
         self.size = (0, 0)
+        self.camera = bool(camera)
         self.codec = "hevc"
         self.lock = threading.Lock()
         self.stop = threading.Event()
@@ -691,11 +692,15 @@ class Stream:
         # Wait for the phone to start: the window may open moments before the
         # capture begins, and there is nothing to decode until it does.
         info = {}
-        for _ in range(60):
+        for _ in range(120):
             if self.stop.is_set():
                 return
-            info = stream_info()
-            if info:
+            candidate = stream_info()
+            # After a screen/camera switch the service can still report the
+            # source we just left for a moment. Ignore it instead of sizing the
+            # window for the wrong geometry.
+            if candidate and bool(candidate.get("camera", False)) == self.camera:
+                info = candidate
                 break
             time.sleep(0.25)
         width = int(info.get("w") or 0)
@@ -704,17 +709,27 @@ class Stream:
             log("no frame size from the service; waiting")
             return
 
+        # A camera sensor is mounted rotated: the phone sends the sensor's
+        # picture plus the rotation needed to show it upright (90/270 for a
+        # portrait phone). Screen streams send rotation 0.
+        rotation = int(info.get("rotation") or 0) % 360
+        mirror = bool(info.get("mirror", False))
+        swap = rotation in (90, 270)
+        disp_w, disp_h = (height, width) if swap else (width, height)
         # The frame size must be exactly what ffmpeg produces: the reader counts
         # bytes, and a one-pixel disagreement leaves it waiting for ever on a
         # frame that never arrives. Compute it here, in whole even numbers, and
         # hand ffmpeg those same two numbers instead of letting it round.
-        out_w = min(DECODE_WIDTH, width) // 2 * 2
-        out_h = max(2, int(round(height * out_w / width)) // 2 * 2)
+        out_w = min(DECODE_WIDTH, disp_w) // 2 * 2
+        out_h = max(2, int(round(disp_h * out_w / disp_w)) // 2 * 2)
+        # Scale before the rotation so the rotated result is out_w x out_h.
+        pre_w, pre_h = (out_h, out_w) if swap else (out_w, out_h)
         with self.lock:
             self.size = (out_w, out_h)
         self.codec = str(info.get("codec", "h264")).lower()
         source = "hevc" if self.codec == "hevc" else "h264"
-        log(f"connecting for {width}x{height} -> {out_w}x{out_h} {source}")
+        log(f"connecting for {width}x{height} -> {out_w}x{out_h} {source} "
+            f"rotation={rotation} mirror={mirror}")
 
         accelerators = hardware_decoders()
         args = ["ffmpeg", "-hide_banner", "-loglevel", "error",
@@ -730,16 +745,25 @@ class Stream:
             args += ["-hwaccel", "vaapi", "-vaapi_device", "/dev/dri/renderD128",
                      "-hwaccel_output_format", "vaapi"]
         args += ["-f", source, "-i", "pipe:0", "-an"]
+        orient = ""
+        if rotation == 90:
+            orient = ",transpose=1"
+        elif rotation == 270:
+            orient = ",transpose=2"
+        elif rotation == 180:
+            orient = ",transpose=3"
+        if mirror:
+            orient += ",hflip"
         if "cuda" in accelerators:
             # scale_cuda keeps the frame on the GPU; one download per frame then
-            # hands RGBA pixels to the window.
-            args += ["-vf", f"scale_cuda={out_w}:{out_h},"
-                            "hwdownload,format=nv12,format=rgba"]
+            # hands RGBA pixels to the window, rotated upright when needed.
+            args += ["-vf", f"scale_cuda={pre_w}:{pre_h},"
+                            f"hwdownload,format=nv12,format=rgba{orient}"]
         elif "vaapi" in accelerators:
-            args += ["-vf", f"scale_vaapi={out_w}:{out_h},"
-                            "hwdownload,format=nv12,format=rgba"]
+            args += ["-vf", f"scale_vaapi={pre_w}:{pre_h},"
+                            f"hwdownload,format=nv12,format=rgba{orient}"]
         else:
-            args += ["-vf", f"scale={out_w}:{out_h}:flags=fast_bilinear"]
+            args += ["-vf", f"scale={pre_w}:{pre_h}:flags=fast_bilinear{orient}"]
         args += ["-pix_fmt", "rgba", "-flush_packets", "1",
                  "-f", "rawvideo", "pipe:1"]
 
@@ -940,7 +964,7 @@ class MirrorWindow(Gtk.ApplicationWindow):
         super().__init__(application=app, title=TITLE)
         self.view_only = view_only
         self.camera_mode = camera
-        self.stream = Stream()
+        self.stream = Stream(camera=camera)
         self.sender = InputSender()
         self.pressed = False
         self.press_at = (0.0, 0.0)

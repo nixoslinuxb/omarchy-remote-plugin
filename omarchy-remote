@@ -1518,15 +1518,21 @@ class MirrorSession:
         erased the audio fields and left the viewer unable to play or record
         sound.
         """
-        old = (self.info.get("w"), self.info.get("h"))
-        new = (info.get("w"), info.get("h"))
-        for key in ("w", "h", "fps", "codec"):
+        old = (self.info.get("w"), self.info.get("h"),
+               self.info.get("rotation"), self.info.get("mirror"))
+        new = (info.get("w"), info.get("h"), info.get("rotation"), info.get("mirror"))
+        for key in ("w", "h", "fps", "codec", "rotation", "mirror"):
             if key in info:
                 self.info[key] = info[key]
         # The phone's screen stream header has no "camera" key; without this the
         # previous camera session's flag stuck and the viewer kept treating a
         # screen mirror as camera output after a switch back.
         self.info["camera"] = bool(info.get("camera", False))
+        # A screen stream is never rotated; a camera's sensor rotation must not
+        # leak into it either.
+        if not self.info["camera"]:
+            self.info["rotation"] = 0
+            self.info["mirror"] = False
         if old != new:
             self.video_epoch += 1
             # Anything still queued belongs to the old geometry.

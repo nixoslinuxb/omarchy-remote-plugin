@@ -659,6 +659,17 @@ class MirrorInfoTests(TempHome):
         self.assertFalse(M.MIRROR.info["camera"])
         self.assertEqual(M.MIRROR.info["w"], 1220)
 
+    def test_camera_rotation_is_reported_and_cleared_for_screen(self):
+        M.MIRROR.info = {}
+        M.MIRROR.adopt_video_info({"w": 1728, "h": 1728, "codec": "hevc",
+                                   "camera": True, "rotation": 90, "mirror": False})
+        self.assertEqual(M.MIRROR.info["rotation"], 90)
+        self.assertEqual(M.MIRROR.state("x")["info"]["rotation"], 90)
+        # Screen header carries no rotation: the camera's must not stick.
+        M.MIRROR.adopt_video_info({"w": 718, "h": 1600, "codec": "hevc"})
+        self.assertEqual(M.MIRROR.info["rotation"], 0)
+        self.assertFalse(M.MIRROR.info["mirror"])
+
 
 class MirrorControlTests(TempHome):
     def test_state_reports_each_phones_own_control_flag(self):
