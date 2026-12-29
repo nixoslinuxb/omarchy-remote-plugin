@@ -1614,7 +1614,11 @@ class MirrorSession:
                 "videoEpoch": self.video_epoch,
                 "audioEpoch": self.audio_epoch,
                 "stats": self.stats,
-                "control": MirrorControl.available(self.owner or self.target)}
+                # Per phone: each phone is told about its own accessibility
+                # service, not the flag of whichever phone owns the session.
+                "control": MirrorControl.available(
+                    device_id if device_id is not None
+                    else (self.owner or self.target))}
 
 
 class MirrorControl:

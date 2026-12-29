@@ -650,6 +650,21 @@ class LiveWindowTests(TempHome):
         self.assertEqual(state, "hidden")
 
 
+class MirrorControlTests(TempHome):
+    def test_state_reports_each_phones_own_control_flag(self):
+        M.MirrorControl.flags.clear()
+        M.MirrorControl.set("phone-a", True)
+        M.MirrorControl.set("phone-b", False)
+        state = M.MIRROR.state("phone-a")
+        self.assertTrue(state["control"])
+        self.assertFalse(M.MIRROR.state("phone-b")["control"])
+        # Session-wide view (no device) follows the owner/target.
+        M.MIRROR.owner = "phone-b"
+        self.assertFalse(M.MIRROR.state()["control"])
+        M.MIRROR.owner = ""
+        M.MirrorControl.flags.clear()
+
+
 class MirrorLatencyTests(TempHome):
     def test_mirror_video_queue_is_a_short_latency_budget(self):
         # The server queue mirrors the phone's: a handful of chunks, not seconds.
