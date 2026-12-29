@@ -650,6 +650,16 @@ class LiveWindowTests(TempHome):
         self.assertEqual(state, "hidden")
 
 
+class MirrorInfoTests(TempHome):
+    def test_switching_back_to_screen_clears_the_camera_flag(self):
+        M.MIRROR.info = {}
+        M.MIRROR.adopt_video_info({"w": 1200, "h": 1200, "codec": "hevc", "camera": True})
+        self.assertTrue(M.MIRROR.info["camera"])
+        M.MIRROR.adopt_video_info({"w": 1220, "h": 2712, "codec": "hevc"})
+        self.assertFalse(M.MIRROR.info["camera"])
+        self.assertEqual(M.MIRROR.info["w"], 1220)
+
+
 class MirrorControlTests(TempHome):
     def test_state_reports_each_phones_own_control_flag(self):
         M.MirrorControl.flags.clear()

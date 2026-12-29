@@ -1520,9 +1520,13 @@ class MirrorSession:
         """
         old = (self.info.get("w"), self.info.get("h"))
         new = (info.get("w"), info.get("h"))
-        for key in ("w", "h", "fps", "codec", "camera"):
+        for key in ("w", "h", "fps", "codec"):
             if key in info:
                 self.info[key] = info[key]
+        # The phone's screen stream header has no "camera" key; without this the
+        # previous camera session's flag stuck and the viewer kept treating a
+        # screen mirror as camera output after a switch back.
+        self.info["camera"] = bool(info.get("camera", False))
         if old != new:
             self.video_epoch += 1
             # Anything still queued belongs to the old geometry.
