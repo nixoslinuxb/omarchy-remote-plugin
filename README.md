@@ -97,10 +97,18 @@ the paired connection — no adb, no scrcpy.
   While a mirror is open the **clipboard syncs both ways** (clips marked
   sensitive are skipped; `OMARCHY_MIRROR_CLIPBOARD=0` turns it off).
 - **Mirror latency**: the stream is tuned for the shortest path — TCP_NODELAY
-  on the service, a small server-side queue (about 1.5 s of slack) instead of a
-  long buffer, ~32 KiB upload batches, encoders asked for realtime priority and
-  no B-frames, decoder output flushed per frame, and the window drawing on the
-  compositor's frame clock (vsync) instead of a polling timer.
+  on the service, a short server-side queue (12 chunks, well under 100 ms)
+  that back-pressures the phone instead of buffering seconds, ~16 KiB upload
+  batches, an encoder chosen for its low-latency feature with realtime/operating
+  rate hints and no B-frames, and a bounded phone-side queue that **never blocks
+  the encoder**: when the link falls behind it drops the backlog, asks the
+  encoder for a keyframe and resumes from that IDR (P-frames after a gap are
+  discarded rather than freezing the picture). The viewer requests a keyframe
+  on connect and after decoder errors, keeps only the newest decoded frame, and
+  draws on the compositor's frame clock (vsync) instead of a polling timer. A
+  small HUD in the corner shows the displayed frame rate and the measured
+  input-to-picture latency; runs of typed characters are coalesced into one
+  text event so fast typing no longer waits for one round trip per key.
 - **Shortcuts and typing**: the phone lists every Omarchy binding and runs it
   on this computer, and can also send in-app chords such as Ctrl+W or Ctrl+Tab
   to the focused window with `wtype`.

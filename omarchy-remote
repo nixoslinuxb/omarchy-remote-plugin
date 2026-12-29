@@ -1291,13 +1291,14 @@ class MirrorSession:
     no second port to open.
     """
 
-    # Video chunks are never dropped (one missing chunk breaks every later
-    # frame), so the queue is the only allowance for a viewer that falls behind.
-    # Keep it short: at 16 Mbit/s each 64 KiB chunk is about 32 ms, so 48
-    # chunks is roughly 1.5 s of slack. A larger queue used to let a brief
-    # stall turn into seconds of permanent lag.
+    # Video chunks are never dropped here (one missing chunk breaks every later
+    # frame until a keyframe), so the queue is the latency budget for a viewer
+    # that falls behind: 12 chunks of a few KiB is well under 100 ms at the
+    # mirror's bitrate. Once it is full the phone is back-pressured through TCP
+    # and on its side drops to the next requested keyframe, instead of letting
+    # a brief stall turn into seconds of permanent lag.
     MAX_QUEUED = 900
-    MAX_VIDEO_QUEUED = 48
+    MAX_VIDEO_QUEUED = 12
 
     def __init__(self):
         self.video = queue.Queue(maxsize=self.MAX_VIDEO_QUEUED)

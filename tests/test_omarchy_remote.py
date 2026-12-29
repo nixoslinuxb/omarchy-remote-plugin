@@ -650,6 +650,14 @@ class LiveWindowTests(TempHome):
         self.assertEqual(state, "hidden")
 
 
+class MirrorLatencyTests(TempHome):
+    def test_mirror_video_queue_is_a_short_latency_budget(self):
+        # The server queue mirrors the phone's: a handful of chunks, not seconds.
+        self.assertLessEqual(M.MIRROR.MAX_VIDEO_QUEUED, 12)
+        self.assertGreaterEqual(M.MIRROR.MAX_VIDEO_QUEUED, 4)
+        self.assertTrue(hasattr(M.MIRROR, "push_video"))
+
+
 class HttpIntegrationTests(TempHome):
     """End-to-end HTTP checks against the real request handler on a local port."""
 

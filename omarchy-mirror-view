@@ -190,6 +190,22 @@ def mirror_command(payload):
         return False
 
 
+# At most one keyframe request per half second: a burst of decoder errors must
+# not turn into a request storm on the phone.
+_KEYFRAME_LOCK = threading.Lock()
+_KEYFRAME_LAST = [0.0]
+
+
+def request_keyframe():
+    """Ask the phone to emit a keyframe now (fast start and after a loss)."""
+    now = time.monotonic()
+    with _KEYFRAME_LOCK:
+        if now - _KEYFRAME_LAST[0] < 0.5:
+            return
+        _KEYFRAME_LAST[0] = now
+    mirror_command({"action": "keyframe"})
+
+
 def stream_info():
     """Frame size and codec of the live capture, as the phone reported them."""
     try:
@@ -322,10 +338,31 @@ class InputSender:
     def _run(self):
         connection = None
         token = ""
+        pending = None
         while True:
-            event = self.queue.get()
+            event = pending if pending is not None else self.queue.get()
+            pending = None
             if event is None:
                 return
+            # Merge runs of single characters into one text event: the phone
+            # inserts the whole string in one accessibility update instead of
+            # one round trip per key, so fast typing no longer falls behind.
+            if event.get("t") == "text":
+                parts = [str(event.get("v", ""))]
+                while True:
+                    try:
+                        nxt = self.queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    if nxt is None:
+                        self.queue.put(None)
+                        break
+                    if nxt.get("t") == "text":
+                        parts.append(str(nxt.get("v", "")))
+                    else:
+                        pending = nxt
+                        break
+                event = {"t": "text", "v": "".join(parts)}
             for _ in range(2):
                 try:
                     if connection is None:
@@ -720,6 +757,8 @@ class Stream:
             raise ValueError(f"HTTP {response.status}")
         log("stream open")
         self.live = True
+        # Start on an IDR instead of waiting for the next periodic keyframe.
+        request_keyframe()
 
         process = subprocess.Popen(
             args,
@@ -774,6 +813,11 @@ class Stream:
             if ("error" in lowered or "could not find ref" in lowered
                     or "non-existing pps" in lowered or "invalid data" in lowered):
                 self.errors += 1
+                # A lost reference freezes the picture until the next keyframe.
+                # Ask the phone for one now so recovery is a frame away, not a
+                # whole GOP away (throttled to one request per 0.5 s).
+                if self.errors in (2, 5, 9, 14, 19):
+                    request_keyframe()
 
     def _read_frames(self, process, out_w, out_h):
         frame_bytes = out_w * out_h * 4
@@ -881,6 +925,13 @@ window { background: transparent; }
 }
 .loading-title { color: #c8d3ce; font-size: 13px; }
 .loading-sub { color: #7b8a83; font-size: 11px; }
+.latency-hud {
+  background-color: rgba(12, 16, 18, 0.62);
+  color: #b9c8c1;
+  font-size: 11px;
+  padding: 3px 9px;
+  border-radius: 9px;
+}
 """
 
 
@@ -899,6 +950,15 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.screen_off = False
         self.clipboard_sync = None
         self.shown_first_frame = False
+        # Latency HUD: time from sending an input event to the picture that
+        # shows its effect, plus the displayed frame rate.
+        self.last_input_at = 0.0
+        self.latency_ms = None
+        self.latency_at = 0.0
+        self.frames_shown = 0
+        self.fps_now = 0.0
+        self.fps_window = time.monotonic()
+        self.hud_next = 0.0
         # A phone-shaped window: the real aspect ratio arrives with the first
         # capture report, so start with a common 9:19.5.
         self.device_size = (1080, 2340)
@@ -1045,6 +1105,16 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.drop_hint.set_valign(Gtk.Align.CENTER)
         self.drop_hint.set_visible(False)
         overlay.add_overlay(self.drop_hint)
+
+        self.hud = Gtk.Label(label="")
+        self.hud.add_css_class("latency-hud")
+        self.hud.set_halign(Gtk.Align.START)
+        self.hud.set_valign(Gtk.Align.END)
+        self.hud.set_margin_start(18)
+        self.hud.set_margin_bottom(18)
+        self.hud.set_visible(False)
+        self.hud.set_can_target(False)
+        overlay.add_overlay(self.hud)
 
         drop = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop.connect("enter", self._on_drop_enter)
@@ -1332,7 +1402,35 @@ class MirrorWindow(Gtk.ApplicationWindow):
             return
         self.screen_off = not self.screen_off
         self.power_button.set_label("Screen on" if self.screen_off else "Screen off")
-        self.sender.send({"t": "screen", "on": not self.screen_off})
+        self._send({"t": "screen", "on": not self.screen_off})
+
+    def _send(self, event):
+        """Posts an input event and remembers when, for the latency HUD."""
+        if event.get("t") != "clipboard":
+            self.last_input_at = time.monotonic()
+        self.sender.send(event)
+
+    def _update_hud(self, now, shown):
+        self.frames_shown += 1
+        if self.last_input_at and now - self.last_input_at < 3.0:
+            self.latency_ms = (now - self.last_input_at) * 1000.0
+            self.latency_at = now
+            self.last_input_at = 0.0
+        if now - self.fps_window >= 0.5:
+            self.fps_now = self.frames_shown / (now - self.fps_window)
+            self.frames_shown = 0
+            self.fps_window = now
+        if now < self.hud_next:
+            return
+        self.hud_next = now + 0.25
+        if self.fps_now <= 0:
+            return
+        parts = [f"{self.fps_now:.0f} fps"]
+        if self.latency_ms is not None and now - self.latency_at < 5.0:
+            parts.append(f"{(self.latency_ms + 0.5):.0f} ms")
+        self.hud.set_label(" · ".join(parts))
+        if not self.hud.get_visible():
+            self.hud.set_visible(True)
 
     def _tick(self):
         out_w, out_h = self.stream.size
@@ -1351,6 +1449,7 @@ class MirrorWindow(Gtk.ApplicationWindow):
                 if not self.shown_first_frame:
                     self.shown_first_frame = True
                     self.stack.set_visible_child_name("picture")
+                self._update_hud(time.monotonic(), newest)
         if out_w > 0 and out_h > 0 and (out_w, out_h) != self.device_size:
             # The decoded frame's proportions, not the source's: the window and
             # the picture must agree or the image sits in the corner.
@@ -1384,7 +1483,7 @@ class MirrorWindow(Gtk.ApplicationWindow):
         if point is None:
             return False
         self.longpress_sent = True
-        self.sender.send({"t": "longpress",
+        self._send({"t": "longpress",
                           "x": round(point[0], 4), "y": round(point[1], 4)})
         return False
 
@@ -1394,13 +1493,13 @@ class MirrorWindow(Gtk.ApplicationWindow):
         button = gesture.get_current_button()
         # Like scrcpy: right click is Back, middle click is Home.
         if button == 3:
-            self.sender.send({"t": "key", "v": "back"})
+            self._send({"t": "key", "v": "back"})
             return
         if button == 2:
-            self.sender.send({"t": "key", "v": "home"})
+            self._send({"t": "key", "v": "home"})
             return
         if button == 8:
-            self.sender.send({"t": "key", "v": "back"})
+            self._send({"t": "key", "v": "back"})
             return
         if button != 1:
             return
@@ -1427,11 +1526,11 @@ class MirrorWindow(Gtk.ApplicationWindow):
         if distance < 12:
             # Sent on every click, so two quick clicks are two taps and Android
             # recognizes a double tap on its own timing.
-            self.sender.send({"t": "tap",
+            self._send({"t": "tap",
                               "x": round(start[0], 4),
                               "y": round(start[1], 4)})
         else:
-            self.sender.send({"t": "drag",
+            self._send({"t": "drag",
                               "x0": round(start[0], 4),
                               "y0": round(start[1], 4),
                               "x1": round(end[0], 4),
@@ -1444,7 +1543,7 @@ class MirrorWindow(Gtk.ApplicationWindow):
         point = self._normalize(*self.last_at)
         if point is None:
             return
-        self.sender.send({"t": "scroll",
+        self._send({"t": "scroll",
                           "x": round(point[0], 4),
                           "y": round(point[1], 4),
                           "dy": round(dy * 0.5, 4)})
@@ -1474,7 +1573,7 @@ class MirrorWindow(Gtk.ApplicationWindow):
             shortcuts = {"c": "copy", "x": "cut", "v": "paste", "a": "selectall"}
             action = shortcuts.get(name.lower())
             if action:
-                self.sender.send({"t": "key", "v": action})
+                self._send({"t": "key", "v": action})
             # Other Ctrl chords have no accessibility equivalent; swallow them
             # so the control character never lands in a text field.
             return True
@@ -1498,13 +1597,13 @@ class MirrorWindow(Gtk.ApplicationWindow):
             event = {"t": "key", "v": special[name]}
             if shift:
                 event["shift"] = True
-            self.sender.send(event)
+            self._send(event)
             return True
         text = Gdk.keyval_to_unicode(keyval)
         if text:
             char = chr(text)
             if char.isprintable() and char not in "\r\n\t":
-                self.sender.send({"t": "text", "v": char})
+                self._send({"t": "text", "v": char})
                 return True
         return False
 
