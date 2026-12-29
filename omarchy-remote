@@ -1425,9 +1425,15 @@ class MirrorSession:
         the side that owns the lifetime.
         """
         with self.lock:
+            # All in one critical section: while the old viewer is being
+            # terminated the phone must not see requested=True with the new
+            # source and start capturing against the dying generation.
             self.source = "camera" if source == "camera" else "screen"
             self.generation += 1
+            self.requested = False
             self.streaming = False
+            self.owner = ""
+            self.info = {k: v for k, v in self.info.items() if k.startswith("audio")}
             viewer, self.viewer = self.viewer, None
             if view_only is not None:
                 self.view_only = bool(view_only)
@@ -1440,10 +1446,8 @@ class MirrorSession:
                 viewer.wait(timeout=3)
             except (subprocess.TimeoutExpired, OSError):
                 pass
-        # `start` refuses while `requested` is still set, so clear it here.
-        with self.lock:
-            self.requested = False
-        return self.start(view_only=self.view_only, source=self.source)
+        return self.start(view_only=self.view_only, source=self.source,
+                          device=self.target)
 
     def stop(self, quiet=False):
         with self.lock:
@@ -1611,10 +1615,17 @@ class MirrorSession:
                 requested = requested and self.target == device_id
             elif self.owner:
                 requested = requested and self.owner == device_id
+        # The capture header is only valid for the source it came from. After a
+        # screen<->camera switch the old header must not be handed to the
+        # viewer or the phone: the viewer sized the window for the old geometry
+        # and the screen stream never got a fresh header, which left the
+        # picture frozen on the first frame of the previous session.
+        info = dict(self.info) if (
+            self.info.get("camera", False) == (self.source == "camera")) else {}
         return {"requested": requested,
                 "streaming": self.streaming,
                 "viewOnly": self.view_only,
-                "info": self.info,
+                "info": info,
                 "source": self.source,
                 "fps": self.fps,
                 "bitrate": self.bitrate,
@@ -4685,9 +4696,20 @@ class Handler(BaseHTTPRequestHandler):
         generation = MIRROR.generation
         epoch = MIRROR.video_epoch
         self._begin_chunked("video/h264")
+        # A viewer always starts on a fresh keyframe, even when the viewer's
+        # own throttled request was suppressed just before a reconnect.
+        MIRROR.push_input({"t": "keyframe"})
         try:
-            while (MIRROR.requested and MIRROR.generation == generation
-                   and MIRROR.video_epoch == epoch):
+            while True:
+                if not MIRROR.requested:
+                    print("omarchy-remote: mirror video out: session ended", flush=True)
+                    break
+                if MIRROR.generation != generation:
+                    print("omarchy-remote: mirror video out: generation changed", flush=True)
+                    break
+                if MIRROR.video_epoch != epoch:
+                    print("omarchy-remote: mirror video out: header changed", flush=True)
+                    break
                 try:
                     item = MIRROR.video.get(timeout=0.5)
                 except queue.Empty:

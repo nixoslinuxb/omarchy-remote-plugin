@@ -12,6 +12,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from importlib.machinery import SourceFileLoader
@@ -661,14 +662,48 @@ class MirrorInfoTests(TempHome):
 
     def test_camera_rotation_is_reported_and_cleared_for_screen(self):
         M.MIRROR.info = {}
+        M.MIRROR.source = "camera"
         M.MIRROR.adopt_video_info({"w": 1728, "h": 1728, "codec": "hevc",
                                    "camera": True, "rotation": 90, "mirror": False})
         self.assertEqual(M.MIRROR.info["rotation"], 90)
         self.assertEqual(M.MIRROR.state("x")["info"]["rotation"], 90)
         # Screen header carries no rotation: the camera's must not stick.
+        M.MIRROR.source = "screen"
         M.MIRROR.adopt_video_info({"w": 718, "h": 1600, "codec": "hevc"})
         self.assertEqual(M.MIRROR.info["rotation"], 0)
         self.assertFalse(M.MIRROR.info["mirror"])
+
+    def test_phone_view_hides_a_header_from_the_other_source(self):
+        M.MIRROR.info = {}
+        M.MIRROR.source = "screen"
+        M.MIRROR.adopt_video_info({"w": 1728, "h": 1728, "camera": True, "codec": "hevc"})
+        # Nobody (phone or viewer) is told the camera header while the service
+        # is on the screen source: the viewer must wait for the screen stream.
+        self.assertEqual(M.MIRROR.state("phone")["info"], {})
+        self.assertEqual(M.MIRROR.state()["info"], {})
+        M.MIRROR.adopt_video_info({"w": 718, "h": 1600, "codec": "hevc"})
+        self.assertEqual(M.MIRROR.state("phone")["info"]["w"], 718)
+
+    def test_switch_source_revokes_request_before_restarting(self):
+        M.MIRROR.requested = True
+        M.MIRROR.streaming = True
+        M.MIRROR.owner = "phone-a"
+        M.MIRROR.source = "camera"
+        M.MIRROR.info = {"w": 1728, "h": 1728, "camera": True, "audio": "aac"}
+        launched = []
+
+        def fake_start(**kwargs):
+            launched.append((kwargs, M.MIRROR.requested, dict(M.MIRROR.info)))
+            return True
+
+        with mock.patch.object(M.MIRROR, "start", side_effect=fake_start), \
+             mock.patch.object(M.MIRROR, "lock", threading.RLock()):
+            M.MIRROR.switch_source("screen")
+        self.assertEqual(launched[0][0]["source"], "screen")
+        self.assertEqual(M.MIRROR.source, "screen")
+        self.assertEqual(M.MIRROR.owner, "")
+        self.assertNotIn("camera", M.MIRROR.info)
+        self.assertEqual(M.MIRROR.info.get("audio"), "aac")
 
 
 class MirrorControlTests(TempHome):
