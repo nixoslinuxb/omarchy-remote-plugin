@@ -73,19 +73,32 @@ def bench(seconds, _unused=0.0):
     the event until the frame showing its effect is on screen.
     """
     import time
+    import socket
     deadline = time.monotonic() + max(3.0, seconds)
-    fast = bool(((local_request("GET", "/api/state").get("mirror") or {})
-                 .get("fastInput") or {}).get("ready"))
-    event = ({"t": "mmove", "dx": 4, "dy": 0} if fast
-             else {"t": "scroll", "x": 0.5, "y": 0.3, "dy": 0.02})
+    control = os.path.join(RUNTIME, "mirror-view.sock")
+    if not os.path.exists(control):
+        print("the mirror window is not open (no control socket)", file=sys.stderr)
+        return 1
+
+    def probe():
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        client.settimeout(3)
+        try:
+            client.connect(control)
+            client.sendall(b"probe\n")
+            return client.recv(16).startswith(b"OK")
+        except OSError:
+            return False
+        finally:
+            client.close()
+
     samples = []
     last = None
     delay = 0.25
     while time.monotonic() < deadline:
-        try:
-            local_request("POST", "/api/mirror/input", event)
-        except (OSError, ValueError):
-            pass
+        if not probe():
+            time.sleep(delay)
+            continue
         time.sleep(delay)
         metrics = ((local_request("GET", "/api/state").get("mirror") or {})
                    .get("metrics") or {})

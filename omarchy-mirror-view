@@ -37,6 +37,7 @@ STATE_FILE = os.path.join(RUNTIME, "state.json")
 TOKEN_FILE = os.path.join(RUNTIME, "token")
 LOG_FILE = os.path.join(RUNTIME, "mirror-view.log")
 METRICS_FILE = os.path.join(RUNTIME, "mirror-metrics.json")
+CONTROL_SOCK = os.path.join(RUNTIME, "mirror-view.sock")
 TITLE = "Phone Mirror"
 
 # Decode width. The phone's own resolution is far larger than the window, and a
@@ -1299,6 +1300,57 @@ class MirrorWindow(Gtk.ApplicationWindow):
         self.add_tick_callback(self._on_tick)
         self._size_to_device()
         GLib.timeout_add(600, self._keep_above)
+        self._start_control_socket()
+
+    def _start_control_socket(self):
+        """Local Unix socket for the latency bench (and future controls).
+
+        Only this user's runtime directory: the bench asks the window to send
+        one harmless probe event (a small mouse move, or a scroll when fast
+        input is off) so the HUD measures the real input-to-picture latency.
+        """
+        def serve():
+            import socket
+            try:
+                os.unlink(CONTROL_SOCK)
+            except OSError:
+                pass
+            server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                server.bind(CONTROL_SOCK)
+                os.chmod(CONTROL_SOCK, 0o600)
+                server.listen(4)
+            except OSError as error:
+                log(f"control socket unavailable: {error}")
+                return
+            while not self.stream.stop.is_set():
+                try:
+                    client, _ = server.accept()
+                except OSError:
+                    break
+                try:
+                    line = client.makefile("r", encoding="utf-8").readline().strip()
+                    if line == "probe" and not self.view_only:
+                        if self.fast_ready:
+                            self._send({"t": "mmove", "dx": 3, "dy": 0})
+                        else:
+                            self._send({"t": "scroll", "x": 0.5, "y": 0.25, "dy": 0.02})
+                        client.sendall(b"OK\n")
+                    else:
+                        client.sendall(b"ERR\n")
+                except OSError:
+                    pass
+                finally:
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
+            try:
+                server.close()
+                os.unlink(CONTROL_SOCK)
+            except OSError:
+                pass
+        threading.Thread(target=serve, daemon=True).start()
 
     # -- recording -----------------------------------------------------------
 
@@ -1398,6 +1450,10 @@ class MirrorWindow(Gtk.ApplicationWindow):
 
     def _on_close(self, *_args):
         self.stream.stop.set()
+        try:
+            os.unlink(CONTROL_SOCK)
+        except OSError:
+            pass
         return False
 
     # -- window shape ---------------------------------------------------------
@@ -1998,7 +2054,13 @@ def main():
     if not os.path.isfile(STATE_FILE) or not os.path.isfile(TOKEN_FILE):
         print(f"{APP}: the remote service is not running", file=sys.stderr)
         return 1
-    return MirrorApp(args.view, camera=args.camera).run([sys.argv[0]])
+    try:
+        return MirrorApp(args.view, camera=args.camera).run([sys.argv[0]])
+    finally:
+        try:
+            os.unlink(CONTROL_SOCK)
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":
