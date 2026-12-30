@@ -1337,6 +1337,11 @@ class MirrorSession:
                      "token": "", "serial": "", "error": ""}
         self.info = {}
         self.lock = threading.Lock()
+        # Guards the video/audio queues together with the epoch checks, so a
+        # chunk of a new stream can never be handed to the connection that is
+        # being replaced (a camera flip used to eat the first keyframe and the
+        # new decoder joined mid-GOP, frozen).
+        self.route = threading.RLock()
         # Bumped on every start/stop. A reader that was blocked when the
         # session ended sees a different generation and leaves; a reader that
         # starts later belongs to the new generation and never sees a stale
@@ -1360,11 +1365,12 @@ class MirrorSession:
             target = self.audio
         else:
             target = self.input
-        while True:
-            try:
-                target.get_nowait()
-            except queue.Empty:
-                return
+        with self.route:
+            while True:
+                try:
+                    target.get_nowait()
+                except queue.Empty:
+                    return
 
     def quality(self):
         return {"fps": self.fps, "bitrate": self.bitrate, "scale": self.scale}
@@ -1587,15 +1593,16 @@ class MirrorSession:
         self.stats["chunks"] = self.stats.get("chunks", 0) + 1
         self.stats["bytes"] = self.stats.get("bytes", 0) + len(data)
         while True:
-            try:
-                self.video.put(data, timeout=0.5)
-                self.stats["queued"] = self.video.qsize()
-                return
-            except queue.Full:
+            with self.route:
                 if not self.requested:
                     return
-                # Still asked for, still no room: keep waiting. The phone
-                # throttles itself through TCP instead of corrupting the stream.
+                try:
+                    self.video.put_nowait(data)
+                    self.stats["queued"] = self.video.qsize()
+                    return
+                except queue.Full:
+                    pass
+            time.sleep(0.05)
 
     def push_audio(self, data):
         """Hand an audio chunk to the viewer.
@@ -1609,12 +1616,15 @@ class MirrorSession:
         self.stats["audioChunks"] = self.stats.get("audioChunks", 0) + 1
         self.stats["audioBytes"] = self.stats.get("audioBytes", 0) + len(data)
         while True:
-            try:
-                self.audio.put(data, timeout=0.5)
-                return
-            except queue.Full:
+            with self.route:
                 if not self.requested:
                     return
+                try:
+                    self.audio.put_nowait(data)
+                    return
+                except queue.Full:
+                    pass
+            time.sleep(0.05)
 
     def push_input(self, payload):
         if not self.requested:
@@ -1629,37 +1639,39 @@ class MirrorSession:
         erased the audio fields and left the viewer unable to play or record
         sound.
         """
-        old = (self.info.get("w"), self.info.get("h"),
-               self.info.get("rotation"), self.info.get("mirror"))
-        new = (info.get("w"), info.get("h"), info.get("rotation"), info.get("mirror"))
-        for key in ("w", "h", "fps", "codec", "rotation", "mirror"):
-            if key in info:
-                self.info[key] = info[key]
-        # The phone's screen stream header has no "camera" key; without this the
-        # previous camera session's flag stuck and the viewer kept treating a
-        # screen mirror as camera output after a switch back.
-        self.info["camera"] = bool(info.get("camera", False))
-        # A screen stream is never rotated; a camera's sensor rotation must not
-        # leak into it either.
-        if not self.info["camera"]:
-            self.info["rotation"] = 0
-            self.info["mirror"] = False
-        if old != new:
-            self.video_epoch += 1
-            # Anything still queued belongs to the old geometry.
-            self.drain("video")
+        with self.route:
+            old = (self.info.get("w"), self.info.get("h"),
+                   self.info.get("rotation"), self.info.get("mirror"))
+            new = (info.get("w"), info.get("h"), info.get("rotation"), info.get("mirror"))
+            for key in ("w", "h", "fps", "codec", "rotation", "mirror"):
+                if key in info:
+                    self.info[key] = info[key]
+            # The phone's screen stream header has no "camera" key; without this
+            # the previous camera session's flag stuck and the viewer kept
+            # treating a screen mirror as camera output after a switch back.
+            self.info["camera"] = bool(info.get("camera", False))
+            # A screen stream is never rotated; a camera's sensor rotation must
+            # not leak into it either.
+            if not self.info["camera"]:
+                self.info["rotation"] = 0
+                self.info["mirror"] = False
+            if old != new:
+                self.video_epoch += 1
+                # Anything still queued belongs to the old geometry.
+                self.drain("video")
 
     def adopt_audio_info(self, info):
         """The audio header: codec, sample rate and channel count."""
-        old = (self.info.get("audio"), self.info.get("audioRate"),
-               self.info.get("audioChannels"))
-        new = (info.get("audio"), info.get("audioRate"), info.get("audioChannels"))
-        for key in ("audio", "audioRate", "audioChannels"):
-            if key in info:
-                self.info[key] = info[key]
-        if old != new:
-            self.audio_epoch += 1
-            self.drain("audio")
+        with self.route:
+            old = (self.info.get("audio"), self.info.get("audioRate"),
+                   self.info.get("audioChannels"))
+            new = (info.get("audio"), info.get("audioRate"), info.get("audioChannels"))
+            for key in ("audio", "audioRate", "audioChannels"):
+                if key in info:
+                    self.info[key] = info[key]
+            if old != new:
+                self.audio_epoch += 1
+                self.drain("audio")
 
     def adopt_clipboard(self, device_id, generation, text):
         """Store the phone's clipboard for the viewer of the same session.
@@ -4848,11 +4860,18 @@ class Handler(BaseHTTPRequestHandler):
         epoch = MIRROR.audio_epoch
         self._begin_chunked("audio/aac")
         try:
-            while (MIRROR.requested and MIRROR.generation == generation
-                   and MIRROR.audio_epoch == epoch):
-                try:
-                    item = MIRROR.audio.get(timeout=0.5)
-                except queue.Empty:
+            while True:
+                item = None
+                with MIRROR.route:
+                    if not (MIRROR.requested and MIRROR.generation == generation
+                            and MIRROR.audio_epoch == epoch):
+                        break
+                    try:
+                        item = MIRROR.audio.get_nowait()
+                    except queue.Empty:
+                        item = None
+                if item is None:
+                    time.sleep(0.01)
                     continue
                 self._write_chunk(item)
         except (OSError, BrokenPipeError):
@@ -4876,18 +4895,23 @@ class Handler(BaseHTTPRequestHandler):
         MIRROR.push_input({"t": "keyframe"})
         try:
             while True:
-                if not MIRROR.requested:
-                    print("omarchy-remote: mirror video out: session ended", flush=True)
-                    break
-                if MIRROR.generation != generation:
-                    print("omarchy-remote: mirror video out: generation changed", flush=True)
-                    break
-                if MIRROR.video_epoch != epoch:
-                    print("omarchy-remote: mirror video out: header changed", flush=True)
-                    break
-                try:
-                    item = MIRROR.video.get(timeout=0.5)
-                except queue.Empty:
+                item = None
+                with MIRROR.route:
+                    if not MIRROR.requested:
+                        print("omarchy-remote: mirror video out: session ended", flush=True)
+                        break
+                    if MIRROR.generation != generation:
+                        print("omarchy-remote: mirror video out: generation changed", flush=True)
+                        break
+                    if MIRROR.video_epoch != epoch:
+                        print("omarchy-remote: mirror video out: header changed", flush=True)
+                        break
+                    try:
+                        item = MIRROR.video.get_nowait()
+                    except queue.Empty:
+                        item = None
+                if item is None:
+                    time.sleep(0.01)
                     continue
                 self._write_chunk(item)
         except (OSError, BrokenPipeError):

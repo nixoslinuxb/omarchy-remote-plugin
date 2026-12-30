@@ -878,6 +878,18 @@ class HttpIntegrationTests(TempHome):
         self.assertEqual(headers.get("Connection"), "close")
 
 
+class ViewerArgsTests(unittest.TestCase):
+    def test_video_decoder_does_not_starve_cuda_probing(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        source = open(os.path.join(root, "omarchy-mirror-view"), encoding="utf-8").read()
+        video = source[source.index("class Stream:"):source.index("class AudioStream"):
+                       ] if "class AudioStream" in source[source.index("class Stream:"):] else source[source.index("class Stream:"):]
+        # A tiny probesize with the CUDA decoder made the front-camera stream
+        # (new keyframe after a flip) stop after one frame.
+        self.assertNotIn('"-probesize", "32"', video)
+        self.assertNotIn('"-analyzeduration", "0"', video)
+
+
 class MirrorFlowTests(TempHome):
     """End-to-end mirror protocol: start, source switch, flip, fast input, stop.
 

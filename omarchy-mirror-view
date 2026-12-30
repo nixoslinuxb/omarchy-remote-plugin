@@ -824,8 +824,12 @@ class Stream:
                 # access units while probing, which is exactly what produces
                 # "First slice in a frame missing" and a frozen first picture.
                 # Measured on a 240-frame clip it lost a quarter of the frames.
-                "-fflags", "discardcorrupt", "-flags", "low_delay",
-                "-probesize", "32", "-analyzeduration", "0"]
+                # No tiny probesize/analyzeduration here: with the CUDA decoder
+                # they made a stream that starts on a keyframe (the front
+                # camera after a flip) decode one or two frames and then stall
+                # for ever. Default probing stops as soon as the VPS/SPS/PPS is
+                # in, so the join latency cost is negligible.
+                "-fflags", "discardcorrupt", "-flags", "low_delay"]
         if "cuda" in accelerators:
             args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
         elif "vaapi" in accelerators:
