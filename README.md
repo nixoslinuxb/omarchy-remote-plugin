@@ -107,8 +107,43 @@ the paired connection — no adb, no scrcpy.
   on connect and after decoder errors, keeps only the newest decoded frame, and
   draws on the compositor's frame clock (vsync) instead of a polling timer. A
   small HUD in the corner shows the displayed frame rate and the measured
-  input-to-picture latency; runs of typed characters are coalesced into one
-  text event so fast typing no longer waits for one round trip per key.
+  input-to-picture latency; runs of typed characters and relative mouse moves
+  are coalesced into one event so neither waits for a round trip per key or
+  pointer motion.
+- **Mirror adaptive quality and codec**: the requested fps/bitrate is a
+  ceiling. When the link cannot keep up (the phone-side frame queue overflows
+  three times inside 10 s) the phone steps down by a third, rebuilds its
+  encoder and restarts the stream header with the lower rate; after 30 s of
+  calm it steps back up. `omarchy-mirror --codec auto|hevc|h264|av1` picks the
+  video codec (auto prefers HEVC, then AV1, then H.264, hardware first).
+- **Mirror fast input (optional, needs adb)**: accessibility input is absolute
+  taps and a limited keyboard. With the **Fast** button in the mirror window
+  (or `omarchy-mirror --fast-input`) the computer starts a tiny helper on the
+  phone over adb — `tools/omarchy-uhid.dex`, run as the shell user — which
+  creates a **virtual HID mouse and keyboard** through `/dev/uhid` and listens
+  on the phone's loopback with a one-time token. The phone app connects to it
+  and then the mirror window sends **relative mouse motion, all five buttons,
+  hover, wheel and real HID key codes** (modifiers, key repeat, shortcuts,
+  games) instead of screen-fraction taps; the cursor is warped back to the
+  window centre at the border so long moves keep going. This needs **wireless
+  debugging** (or USB adb) and the phone matched by model in `adb devices -l`
+  (`OMARCHY_ADB_SERIAL` overrides); without adb the button reports why and the
+  accessibility path stays in use. The helper is stopped when fast input is
+  turned off or the mirror ends, and only runs while the mirror is open.
+- **Mirror camera flip**: in camera mode the **Flip** button (or
+  `omarchy-mirror --flip`) switches between the back and front camera; the new
+  header carries the front camera's rotation and mirroring. The video decoder
+  uses default probing (a tiny probesize with the CUDA decoder made a stream
+  starting on a fresh keyframe — the front camera right after a flip — decode
+  one frame and stall), and the server hands a chunk that arrives while a
+  stream is being replaced back to the queue instead of writing it into the
+  dying connection, so the new decoder always joins on its keyframe.
+- **Mirror latency measurement**: `omarchy-mirror --bench SECONDS` asks the
+  mirror window over its local control socket to send harmless probe events
+  every 250 ms and samples the measured input-to-picture latency (HUD, written
+  to `$XDG_RUNTIME_DIR/omarchy-remote/mirror-metrics.json`), printing median,
+  average, p95 and minimum; `omarchy-mirror --stats` prints the current state,
+  codec, fps and latency.
 - **Shortcuts and typing**: the phone lists every Omarchy binding and runs it
   on this computer, and can also send in-app chords such as Ctrl+W or Ctrl+Tab
   to the focused window with `wtype`.
