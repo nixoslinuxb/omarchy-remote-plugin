@@ -12,6 +12,7 @@ computer restarts.
 - Companion app: [nixoslinuxb/omarchy-remote-android](https://github.com/nixoslinuxb/omarchy-remote-android)
 - Tested on Omarchy 4.x / Quickshell on Wayland
 - Everything is open source (MIT); no telemetry, no external servers
+- **Türkçe:** [README.tr.md](README.tr.md)
 
 <p align="center">
   <img src="screenshots/mirror-demo.gif" width="28%" alt="Mirror window mirroring the phone live" />
