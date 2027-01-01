@@ -4553,6 +4553,10 @@ class Handler(BaseHTTPRequestHandler):
                      "deviceName": (read_devices().get(self.device) or {}).get("name", ""),
                      "notificationsMuted": notifications_muted(),
                      "disconnected": os.path.exists(DISCONNECT_FILE),
+                     # OBS control is opt-in on the computer; the phone hides
+                     # its OBS entry unless the computer enabled it (or this
+                     # phone was granted obs_control).
+                     "obsEnabled": obs_configured(),
                      # What this phone may do on the computer; granted on the
                      # computer with `omarchy-remote perms`.
                      "permissions": device_perms(self.device),

@@ -973,6 +973,15 @@ class ObsHttpTests(TempHome):
         self.assertFalse(data["permission"])
         self.assertTrue(data["configured"])
         self.assertEqual(data["obs"]["error"], "OBS is not running")
+        # /api/state tells the phone whether OBS control is opted in at all,
+        # so the OBS entry can be hidden for people who do not use OBS.
+        status, state = self.request("GET", "/api/state", token=self.phone_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(state["obsEnabled"])
+        with mock.patch.object(M._MOD_OBS, "load_settings", return_value={}):
+            status, state = self.request("GET", "/api/state", token=self.phone_token)
+            self.assertEqual(status, 200)
+            self.assertFalse(state["obsEnabled"])
 
     def test_actions_need_the_obs_control_permission(self):
         status, data = self.request("POST", "/api/obs/action", {"action": "stream_start"},
