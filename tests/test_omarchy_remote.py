@@ -1361,7 +1361,19 @@ class FakeObsServer:
                 {"inputName": "Mic/Aux", "inputKind": "pulse_input_capture"},
                 {"inputName": "Desktop Audio", "inputKind": "pulse_output_capture"},
                 {"inputName": "Camera", "inputKind": "v4l2_input"},
+                {"inputName": "Screen Capture (PipeWire)", "inputKind": "pipewire-screen-capture-source"},
             ]}
+        if request_type == "GetInputSettings":
+            if data.get("inputName") == "Screen Capture (PipeWire)":
+                return True, 100, {"inputKind": "pipewire-screen-capture-source",
+                                   "inputSettings": {"RestoreToken": "", "ShowCursor": True}}
+            return False, 600, {}
+        if request_type == "PressInputPropertiesButton":
+            self.calls.append(("PressInputPropertiesButton", data))
+            return True, 100, {}
+        if request_type == "SetInputSettings":
+            self.calls.append(("SetInputSettings", data))
+            return True, 100, {}
         if request_type == "GetInputMute":
             if data.get("inputName") == "Camera":
                 return False, 600, {}
@@ -1468,6 +1480,10 @@ class ObsTests(TempHome):
         # Only audio-capable inputs are listed, with mute and volume.
         self.assertEqual([(i["name"], i["mute"], i["volume"]) for i in state["inputs"]],
                          [("Mic/Aux", True, 50.0), ("Desktop Audio", False, 50.0)])
+        # PipeWire capture inputs are reported with their cursor switch.
+        self.assertEqual(state["captures"], [{"name": "Screen Capture (PipeWire)",
+                                              "kind": "pipewire-screen-capture-source",
+                                              "cursor": True, "window": False}])
         self.assertEqual(state["transition"], "Fade")
         self.assertEqual(state["transitionDuration"], 300)
         self.assertEqual(state["fps"], 60.0)
@@ -1505,6 +1521,16 @@ class ObsTests(TempHome):
         ok, error, _ = O.OBS.act({"action": "transition", "name": "Cut"})
         self.assertTrue(ok, error)
         self.assertIn(("SetCurrentSceneTransition", {"transitionName": "Cut"}), self.obs.calls)
+        # The source picker (whole screen or one window) opens on the computer.
+        ok, error, _ = O.OBS.act({"action": "pick_source"})
+        self.assertTrue(ok, error)
+        self.assertIn(("PressInputPropertiesButton", {"inputName": "Screen Capture (PipeWire)",
+                                                       "propertyName": "Reload"}), self.obs.calls)
+        ok, error, _ = O.OBS.act({"action": "capture_cursor", "on": False})
+        self.assertTrue(ok, error)
+        self.assertIn(("SetInputSettings", {"inputName": "Screen Capture (PipeWire)",
+                                            "inputSettings": {"ShowCursor": False},
+                                            "overlay": True}), self.obs.calls)
         ok, error, _ = O.OBS.act({"action": "bogus"})
         self.assertFalse(ok)
         self.assertEqual(error, "unknown action")

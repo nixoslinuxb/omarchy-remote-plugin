@@ -528,12 +528,14 @@ class ObsControl:
         self.last_error = ""
         return client
 
-    def _request(self, request_type, request_data=None):
+    def _request(self, request_type, request_data=None, timeout=None):
         client = self.client
         if client is None or not client.alive:
             raise ObsError("OBS is not connected")
         try:
-            return client.request(request_type, request_data)
+            if timeout is None:
+                return client.request(request_type, request_data)
+            return client.request(request_type, request_data, timeout=timeout)
         except ObsError as error:
             if not client.alive:
                 self._drop(str(error))
@@ -622,6 +624,7 @@ class ObsControl:
             except ObsError:
                 pass
         inputs = []
+        captures = []
         try:
             listing = self._request("GetInputList").get("inputs") or []
             for item in listing:
@@ -629,6 +632,16 @@ class ObsControl:
                     continue
                 name = str(item["inputName"])
                 kind = str(item.get("inputKind") or "")
+                if "pipewire" in kind and "capture" in kind:
+                    cursor = True
+                    try:
+                        settings = self._request("GetInputSettings", {"inputName": name}).get("inputSettings") or {}
+                        cursor = bool(settings.get("ShowCursor", True))
+                    except ObsError:
+                        pass
+                    captures.append({"name": name, "kind": kind, "cursor": cursor,
+                                     "window": "window" in kind})
+                    continue
                 try:
                     mute = bool(self._request("GetInputMute", {"inputName": name}).get("inputMuted", False))
                     volume = self._request("GetInputVolume", {"inputName": name})
@@ -681,6 +694,7 @@ class ObsControl:
             "previewScene": preview,
             "scenes": scenes,
             "sources": sources,
+            "captures": captures,
             "inputs": inputs,
             "transitions": transitions,
             "transition": current_transition,
@@ -799,6 +813,36 @@ class ObsControl:
             # destructive action: the phone must say confirm=true (its dialog).
             if not confirm:
                 return False, "confirmation required", self.snapshot()
+        if action in ("pick_source", "capture_cursor"):
+            with self.lock:
+                config = read_obs_config()
+                if not config["serverEnabled"]:
+                    return False, "OBS WebSocket server is disabled", self.snapshot(force=True)
+                if self._ensure(config) is None:
+                    return False, self.last_error or "OBS is not running", self.snapshot(force=True)
+                try:
+                    listing = self._request("GetInputList").get("inputs") or []
+                    names = [str(item.get("inputName")) for item in listing
+                             if isinstance(item, dict) and item.get("inputName")
+                             and "pipewire" in str(item.get("inputKind") or "")
+                             and "capture" in str(item.get("inputKind") or "")]
+                    if not names:
+                        return False, "no PipeWire capture source in OBS", self.snapshot(force=True)
+                    if action == "pick_source":
+                        # The system picker (screen or a single window) opens on
+                        # the computer; the phone cannot answer it.
+                        self._request("PressInputPropertiesButton",
+                                      {"inputName": names[0], "propertyName": "Reload"}, timeout=2.0)
+                        return True, "", self.snapshot(force=True)
+                    show = bool(payload.get("on", True))
+                    for name in names:
+                        self._request("SetInputSettings", {
+                            "inputName": name,
+                            "inputSettings": {"ShowCursor": show},
+                            "overlay": True})
+                    return True, "", self.snapshot(force=True)
+                except ObsError as error:
+                    return False, str(error), self.snapshot(force=True)
         if action == "source_visible":
             name = str(payload.get("name") or "")
             visible = bool(payload.get("visible", True))

@@ -332,8 +332,11 @@ bağlantı üzerinden yayınlar — adb yok, scrcpy yok.
   duraklatmayı, sanal kamerayı, tekrar tamponunu kaydetmeyi/başlatmayı, program
   ve önizleme sahneleriyle stüdyo modunu ve geçiş tetiklemeyi, sahne
   değiştirmeyi (stüdyo modunda uzun basma önizleme seçer), geçerli program
-  sahnesindeki kaynakların görünürlüğünü, ses girişlerinin susturma ve ses
-  düzeyini, sahne geçişini ve süresini, OBS FPS/CPU/atlanan kare
+  sahnesindeki kaynakların görünürlüğünü, ekran yakalamanın imleç düğmesini ve
+  bir **seçici** düğmesini (OBS'nin PipeWire yakalaması tüm masaüstü, tek
+  pencere veya bölge seçimini bilgisayardaki sistem seçicisiyle yaptırır; bu
+  seçici bilgisayarın ekranında açılır ve orada yanıtlanır), ses girişlerinin
+  susturma ve ses düzeyini, sahne geçişini ve süresini, OBS FPS/CPU/atlanan kare
   istatistiklerini gösterir. Oyun çalışırken ikinci ekran, süreyle birlikte bir
   **LIVE/REC** etiketi gösterir ve bu etiket aynı sayfayı açar. OBS çalışmıyor,
   WebSocket sunucusu kapalı veya telefonda `obs_control` yoksa sayfa ne

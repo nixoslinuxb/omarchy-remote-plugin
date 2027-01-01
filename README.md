@@ -346,8 +346,11 @@ the paired connection — no adb, no scrcpy.
   computer refuses an unconfirmed stop), pause recording, virtual camera,
   replay buffer save/start, studio mode with program/preview scenes and
   transition trigger, scene switching (long-press previews in studio mode),
-  source visibility in the current program scene, audio input mute and volume,
-  scene transitions and duration, and OBS FPS/CPU/skipped-frame stats. While a
+  source visibility in the current program scene, the screen capture's cursor
+  toggle and a **picker** button (OBS's PipeWire capture lets the computer's
+  system picker choose the whole desktop, one window, or a region; that picker
+  opens on the computer's screen and is answered there), audio input mute and
+  volume, scene transitions and duration, and OBS FPS/CPU/skipped-frame stats. While a
   game is running the second screen shows a **LIVE/REC** chip with elapsed
   time that opens the same page. If OBS is not running, its WebSocket server is
   disabled, or the phone lacks `obs_control`, the page explains what to do.
