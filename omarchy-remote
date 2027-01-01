@@ -5753,7 +5753,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             ok, error, state = OBS.act(body)
             code = 200 if ok else (409 if error == "confirmation required" else 502)
-            return self._send(code, {"ok": ok, "error": error or None, "obs": state})
+            # The phone replaces its page state with this reply, so it needs
+            # the same permission/configured flags as GET /api/obs.
+            return self._send(code, {
+                "ok": ok, "error": error or None, "obs": state,
+                "permission": device_has_perm(self.device, "obs_control"),
+                "configured": obs_configured(),
+            })
         if path == "/api/present":
             action = str(body.get("action") or "")
             if action == "lock":

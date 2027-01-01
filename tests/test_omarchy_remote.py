@@ -996,9 +996,13 @@ class ObsHttpTests(TempHome):
         self.assertTrue(data["ok"])
         self.assertEqual(self.actions, [{"action": "stream_start"}])
         # The local client always has the permission.
-        status, _ = self.request("POST", "/api/obs/action", {"action": "scene", "name": "Chat"},
-                                 token=self.local_token)
+        status, data = self.request("POST", "/api/obs/action", {"action": "scene", "name": "Chat"},
+                                    token=self.local_token)
         self.assertEqual(status, 200)
+        # The action reply repeats the permission so the phone keeps allowing
+        # the controls after it replaces its state with the reply.
+        self.assertTrue(data["permission"])
+        self.assertIn("configured", data)
 
 
 class ViewerArgsTests(unittest.TestCase):
