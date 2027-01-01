@@ -878,6 +878,40 @@ class HttpIntegrationTests(TempHome):
         self.assertEqual(headers.get("Connection"), "close")
 
 
+class FastInputBuildTests(TempHome):
+    def test_fast_input_dex_is_compiled_from_the_repository_source(self):
+        # The repository ships only UhidServer.java; the dex is built locally
+        # (javac + d8 from the Android SDK) and cached per source hash. This is
+        # what lets a reviewer verify the code that runs on the phone.
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.assertTrue(os.path.isfile(os.path.join(root, "tools", "UhidServer.java")))
+        self.assertFalse(os.path.isfile(os.path.join(root, "tools", "omarchy-uhid.dex")))
+        try:
+            dex = M._build_fast_dex()
+        except RuntimeError as error:
+            self.skipTest(f"no JDK/Android SDK here: {error}")
+        self.assertTrue(os.path.isfile(dex))
+        self.assertIn(os.path.join("fast-input", "omarchy-uhid-"), dex)
+        with open(dex, "rb") as handle:
+            self.assertTrue(handle.read(4).startswith(b"dex\n"))
+        self.assertEqual(M._build_fast_dex(), dex)
+
+    def test_fast_input_without_a_jdk_explains_why(self):
+        M.MIRROR.requested = True
+        M.MIRROR.target = "phone-a"
+        try:
+            with mock.patch.object(M, "_build_fast_dex",
+                                   side_effect=RuntimeError("javac is required")), \
+                 mock.patch.object(M.shutil, "which", return_value="/usr/bin/adb"), \
+                 mock.patch.object(M, "_adb_serial_for", return_value="serial-1"):
+                ok, error = M.MIRROR.set_fast_input(True)
+        finally:
+            M.MIRROR.requested = False
+            M.MIRROR.target = ""
+        self.assertFalse(ok)
+        self.assertIn("javac", error)
+
+
 class ViewerArgsTests(unittest.TestCase):
     def test_video_decoder_does_not_starve_cuda_probing(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

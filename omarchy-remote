@@ -100,7 +100,8 @@ LOG_MAX_BYTES = 2 * 1024 * 1024
 # interrupted or malformed stream cannot allocate or hold a worker forever.
 MIRROR_MAX_CHUNK = 2 * 1024 * 1024
 MIRROR_IDLE_TIMEOUT = 15
-# Optional fast input: a tiny helper (tools/omarchy-uhid.dex) started over adb
+# Optional fast input: a tiny helper (tools/UhidServer.java, compiled here with
+# javac + the Android SDK d8 into a dex) started over adb
 # in the shell user creates a virtual HID mouse + keyboard and listens on the
 # phone's loopback; the phone app connects to it with a one-time token.
 MIRROR_FAST_PORT = 27183
@@ -1533,10 +1534,10 @@ class MirrorSession:
         serial = _adb_serial_for(name)
         if not serial:
             return False, "no adb device matches this phone (enable wireless debugging)"
-        dex = os.path.join(os.path.dirname(os.path.realpath(__file__)), "tools",
-                           "omarchy-uhid.dex")
-        if not os.path.isfile(dex):
-            return False, "fast input helper is missing"
+        try:
+            dex = _build_fast_dex()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            return False, str(error)
         token = secrets.token_hex(8)
         try:
             push = subprocess.run(
@@ -1780,6 +1781,74 @@ def _mirror_metrics():
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def _build_fast_dex():
+    """Compiles tools/UhidServer.java into a dex with the local JDK and SDK.
+
+    The repository ships only the Java source; the dex is built on this
+    computer when fast input is enabled, so the code that runs on the phone is
+    always the reviewed source in this repository (no prebuilt binary). The
+    result is cached per source hash under the state directory.
+    """
+    import tempfile
+    here = os.path.dirname(os.path.realpath(__file__))
+    source = os.path.join(here, "tools", "UhidServer.java")
+    if not os.path.isfile(source):
+        raise RuntimeError("fast input helper source is missing")
+    with open(source, "rb") as handle:
+        digest = hashlib.sha256(handle.read()).hexdigest()[:16]
+    cache_dir = os.path.join(STATE_DIR, "fast-input")
+    cached = os.path.join(cache_dir, "omarchy-uhid-" + digest + ".dex")
+    if os.path.isfile(cached):
+        return cached
+    # ANDROID_HOME is sometimes pointed at platform-tools; look at the usual
+    # SDK roots (and the parent of the configured one) for platforms/build-tools.
+    roots = []
+    for value in (os.environ.get("ANDROID_HOME"), os.environ.get("ANDROID_SDK_ROOT")):
+        if value:
+            roots.append(value)
+            roots.append(os.path.dirname(value.rstrip("/")))
+    roots += [os.path.join(os.path.expanduser("~"), "sdk"),
+              os.path.join(os.path.expanduser("~"), "Android", "Sdk"),
+              "/opt/android-sdk", "/usr/lib/android-sdk"]
+    jars, d8s = [], []
+    for root in dict.fromkeys(roots):
+        jars = glob.glob(os.path.join(root, "platforms", "android-*", "android.jar"))
+        d8s = glob.glob(os.path.join(root, "build-tools", "*", "d8"))
+        if jars and d8s:
+            break
+    jars.sort(key=lambda path: os.path.basename(os.path.dirname(path)))
+    d8s.sort(key=lambda path: os.path.basename(os.path.dirname(path)))
+    javac = shutil.which("javac")
+    if not javac:
+        java_home = os.environ.get("JAVA_HOME") or ""
+        candidate = os.path.join(java_home, "bin", "javac") if java_home else ""
+        javac = candidate if candidate and os.path.isfile(candidate) else None
+    if not javac:
+        raise RuntimeError("javac is required to build the fast input helper (install a JDK)")
+    if not jars or not d8s:
+        raise RuntimeError("Android SDK (platforms/android-*/android.jar and build-tools d8) "
+                           "is required to build the fast input helper")
+    jar, d8 = jars[-1], d8s[-1]
+    os.makedirs(cache_dir, mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="omarchy-uhid-") as work:
+        compiled = subprocess.run(
+            [javac, "-source", "8", "-target", "8", "-nowarn", "-cp", jar, "-d", work, source],
+            capture_output=True, text=True, timeout=60)
+        if compiled.returncode != 0:
+            raise RuntimeError("javac failed: " + (compiled.stderr or "").strip()[:200])
+        classes = glob.glob(os.path.join(work, "UhidServer*.class"))
+        built = subprocess.run(
+            [d8, "--output", work, "--min-api", "36", "--lib", jar, *classes],
+            capture_output=True, text=True, timeout=60)
+        if built.returncode != 0 or not os.path.isfile(os.path.join(work, "classes.dex")):
+            raise RuntimeError("d8 failed: " + (built.stderr or "").strip()[:200])
+        tmp = cached + ".new"
+        shutil.copyfile(os.path.join(work, "classes.dex"), tmp)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, cached)
+    return cached
 
 
 def _adb_serial_for(device_name):
