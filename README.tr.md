@@ -112,8 +112,11 @@ bağlantı üzerinden yayınlar — adb yok, scrcpy yok.
 - **Ayna hızlı girdi (isteğe bağlı, adb gerekir)**: erişilebilirlik girdisi
   mutlak dokunuşlar ve sınırlı bir klavyedir. Ayna penceresindeki **Fast** düğmesi
   (veya `omarchy-mirror --fast-input`) ile bilgisayar adb üzerinden telefonda küçük
-  bir yardımcı başlatır — `tools/omarchy-uhid.dex`, shell kullanıcısı olarak
-  çalışır — bu yardımcı `/dev/uhid` üzerinden **sanal HID fare ve klavye** oluşturur
+  bir yardımcı başlatır — `tools/UhidServer.java`, bu bilgisayarda `javac` ve
+  Android SDK `d8` ile önbelleğe derlenen bir dex'e çevrilir (depoda ön-derlenmiş
+  ikili yoktur, böylece telefonda çalışan kod bu depodaki incelenmiş kaynaktır),
+  shell kullanıcısı olarak çalışır — bu yardımcı `/dev/uhid` üzerinden **sanal HID
+  fare ve klavye** oluşturur
   ve telefonun loopback'inde tek kullanımlık bir token ile dinler. Telefon
   uygulaması ona bağlanır ve ayna penceresi ekran-oranlı dokunuşlar yerine
   **göreli fare hareketi, beş düğmenin tümü, hover, tekerlek ve gerçek HID tuş
@@ -122,6 +125,9 @@ bağlantı üzerinden yayınlar — adb yok, scrcpy yok.
   **kablosuz hata ayıklama** (veya USB adb) ve telefonun `adb devices -l` içinde
   modeliyle eşleşmesini gerektirir (`OMARCHY_ADB_SERIAL` geçersiz kılar); adb
   yoksa düğme nedenini söyler ve erişilebilirlik yolu kullanılmaya devam eder.
+  Dex'i derlemek için bir JDK (`javac`) ve Android SDK
+  (`platforms/android-*/android.jar` + `build-tools/*/d8`; `ANDROID_HOME`,
+  `~/sdk`, … üzerinden bulunur) gerekir; bunlar yoksa düğme nedenini söyler.
   Yardımcı, hızlı girdi kapatılınca veya ayna bitince durdurulur ve yalnız ayna
   açıkken çalışır.
 - **Ayna kamera çevirme**: kamera modunda **Flip** düğmesi (veya

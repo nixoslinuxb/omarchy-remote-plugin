@@ -120,7 +120,10 @@ the paired connection — no adb, no scrcpy.
 - **Mirror fast input (optional, needs adb)**: accessibility input is absolute
   taps and a limited keyboard. With the **Fast** button in the mirror window
   (or `omarchy-mirror --fast-input`) the computer starts a tiny helper on the
-  phone over adb — `tools/omarchy-uhid.dex`, run as the shell user — which
+  phone over adb — `tools/UhidServer.java`, compiled on this computer with
+  `javac` and the Android SDK `d8` into a cached dex (no prebuilt binary is
+  shipped, so the code that runs on the phone is the reviewed source in this
+  repository), run as the shell user — which
   creates a **virtual HID mouse and keyboard** through `/dev/uhid` and listens
   on the phone's loopback with a one-time token. The phone app connects to it
   and then the mirror window sends **relative mouse motion, all five buttons,
@@ -129,8 +132,11 @@ the paired connection — no adb, no scrcpy.
   window centre at the border so long moves keep going. This needs **wireless
   debugging** (or USB adb) and the phone matched by model in `adb devices -l`
   (`OMARCHY_ADB_SERIAL` overrides); without adb the button reports why and the
-  accessibility path stays in use. The helper is stopped when fast input is
-  turned off or the mirror ends, and only runs while the mirror is open.
+  accessibility path stays in use. Building the dex needs a JDK (`javac`) and an
+  Android SDK (`platforms/android-*/android.jar` + `build-tools/*/d8`, found
+  via `ANDROID_HOME`, `~/sdk`, …); without them the button says so. The helper
+  is stopped when fast input is turned off or the mirror ends, and only runs
+  while the mirror is open.
 - **Mirror camera flip**: in camera mode the **Flip** button (or
   `omarchy-mirror --flip`) switches between the back and front camera; the new
   header carries the front camera's rotation and mirroring. The video decoder
