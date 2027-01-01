@@ -912,6 +912,95 @@ class FastInputBuildTests(TempHome):
         self.assertIn("javac", error)
 
 
+class ObsHttpTests(TempHome):
+    """The /api/obs endpoints through the real request handler."""
+
+    def setUp(self):
+        super().setUp()
+        import http.client
+        import threading
+        self.http_client = http.client
+        M.PAIR_ATTEMPTS.clear()
+        M.Config.pairing_key = "test-pairing-key"
+        M.Config.fingerprint = "00:11:22"
+        self.phone_id, self.phone_token = M.register_device("test-phone-1", "Test Phone")
+        self.local_id, self.local_token = M.register_device(M.LOCAL_DEVICE, "This computer")
+        self.httpd = M.ThreadingHTTPServer(("127.0.0.1", 0), M.Handler)
+        self.httpd.daemon_threads = True
+        self.port = self.httpd.server_address[1]
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        self.snapshot = {"available": False, "error": "OBS is not running"}
+        self.actions = []
+        self.patches = [
+            mock.patch.object(M, "OBS", mock.Mock(
+                snapshot=lambda force=False: dict(self.snapshot),
+                act=lambda payload: (self.actions.append(payload) or (True, "", {"available": True})))),
+            mock.patch.object(M._MOD_OBS, "load_settings", side_effect=lambda: {"obs": {"enabled": True}}),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self.patches):
+            patch.stop()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=3)
+        M.PAIR_ATTEMPTS.clear()
+        super().tearDown()
+
+    def request(self, method, path, body=None, token=None):
+        connection = self.http_client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        payload = None
+        if token is not None:
+            headers["X-Token"] = token
+        if body is not None:
+            payload = json.dumps(body).encode()
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=payload, headers=headers)
+        response = connection.getresponse()
+        data = response.read()
+        connection.close()
+        return response.status, json.loads(data)
+
+    def test_state_needs_a_token_and_reports_permission(self):
+        status, _ = self.request("GET", "/api/obs")
+        self.assertEqual(status, 401)
+        status, data = self.request("GET", "/api/obs", token=self.phone_token)
+        self.assertEqual(status, 200)
+        self.assertFalse(data["permission"])
+        self.assertTrue(data["configured"])
+        self.assertEqual(data["obs"]["error"], "OBS is not running")
+
+    def test_actions_need_the_obs_control_permission(self):
+        status, data = self.request("POST", "/api/obs/action", {"action": "stream_start"},
+                                    token=self.phone_token)
+        self.assertEqual(status, 403)
+        self.assertEqual(data["error"], "permission required: obs_control")
+        self.assertEqual(self.actions, [])
+        # The computer grants it; the phone cannot grant itself.
+        status, _ = self.request("POST", "/api/device/permissions",
+                                 {"device": self.phone_id, "perm": "obs_control", "allow": True},
+                                 token=self.phone_token)
+        self.assertEqual(status, 403)
+        status, data = self.request("POST", "/api/device/permissions",
+                                    {"device": self.phone_id, "perm": "obs_control", "allow": True},
+                                    token=self.local_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["permissions"]["obs_control"])
+        status, data = self.request("POST", "/api/obs/action", {"action": "stream_start"},
+                                    token=self.phone_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(data["ok"])
+        self.assertEqual(self.actions, [{"action": "stream_start"}])
+        # The local client always has the permission.
+        status, _ = self.request("POST", "/api/obs/action", {"action": "scene", "name": "Chat"},
+                                 token=self.local_token)
+        self.assertEqual(status, 200)
+
+
 class ViewerArgsTests(unittest.TestCase):
     def test_video_decoder_does_not_starve_cuda_probing(self):
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1133,6 +1222,330 @@ class MirrorFlowTests(TempHome):
         other = M.MIRROR.state("someone-else")
         self.assertFalse(other["fastInput"]["ready"])
         self.assertEqual(other["fastInput"]["token"], "abcdef")
+
+
+class FakeObsServer:
+    """A tiny in-process obs-websocket v5 server (loopback, plain ws)."""
+
+    def __init__(self, password="secret"):
+        import socket as socket_mod
+        self.socket_mod = socket_mod
+        self.password = password
+        self.salt = "saltysalt"
+        self.challenge = "challengy"
+        self.calls = []
+        self.requests = []
+        self.streaming = False
+        self.recording = False
+        self.scene = "Game"
+        self.server = socket_mod.socket(socket_mod.AF_INET, socket_mod.SOCK_STREAM)
+        self.server.setsockopt(socket_mod.SOL_SOCKET, socket_mod.SO_REUSEADDR, 1)
+        self.server.bind(("127.0.0.1", 0))
+        self.server.listen(4)
+        self.port = self.server.getsockname()[1]
+        self.stop = False
+        self.thread = None
+
+    def start(self):
+        import threading
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+        return self
+
+    def close(self):
+        self.stop = True
+        try:
+            self.server.close()
+        except OSError:
+            pass
+
+    def _run(self):
+        import socket as socket_mod
+        self.server.settimeout(0.2)
+        while not self.stop:
+            try:
+                conn, _ = self.server.accept()
+            except (socket_mod.timeout, OSError):
+                continue
+            threading.Thread(target=self._client, args=(conn,), daemon=True).start()
+
+    def _client(self, conn):
+        import socket as socket_mod
+        O = M._MOD_OBS
+        conn.settimeout(3)
+        try:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                piece = conn.recv(1024)
+                if not piece:
+                    return
+                head += piece
+            lines = head.decode("latin-1").split("\r\n")
+            key = ""
+            for line in lines:
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            reply = (
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n"
+                "Connection: Upgrade\r\nSec-WebSocket-Accept: " +
+                O.ws_accept_key(key) + "\r\n\r\n"
+            ).encode("ascii")
+            conn.sendall(reply)
+            hello = {"op": 0, "d": {"obsWebSocketVersion": "5.5.0", "rpcVersion": 1,
+                                    "authentication": {"salt": self.salt,
+                                                       "challenge": self.challenge}}}
+            conn.sendall(O.ws_server_frame(json.dumps(hello)))
+            opcode, payload = O.ws_read_frame(conn)
+            identify = json.loads(payload)
+            if identify.get("op") != 1:
+                return
+            expected = O.obs_auth_response(self.password, self.salt, self.challenge)
+            if (identify.get("d") or {}).get("authentication") != expected:
+                conn.sendall(O.ws_server_frame(json.dumps(
+                    {"op": 7, "d": {"requestId": "x", "requestStatus": {"result": False, "code": 4003}}})))
+                return
+            conn.sendall(O.ws_server_frame(json.dumps({"op": 2, "d": {"negotiatedRpcVersion": 1}})))
+            while not self.stop:
+                try:
+                    opcode, payload = O.ws_read_frame(conn)
+                except (OSError, ValueError, ConnectionError):
+                    return
+                if opcode == 8:
+                    return
+                if opcode == 9:
+                    conn.sendall(O.ws_server_frame(payload, opcode=0xA))
+                    continue
+                message = json.loads(payload)
+                if message.get("op") != 6:
+                    continue
+                data = message.get("d") or {}
+                request_type = data.get("requestType")
+                request_id = data.get("requestId")
+                self.requests.append((request_type, data.get("requestData") or {}))
+                result, code, response = self._answer(request_type, data.get("requestData") or {})
+                conn.sendall(O.ws_server_frame(json.dumps({"op": 7, "d": {
+                    "requestType": request_type, "requestId": request_id,
+                    "requestStatus": {"result": result, "code": code},
+                    "responseData": response}})))
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def _answer(self, request_type, data):
+        if request_type == "GetVersion":
+            return True, 100, {"obsVersion": "31.1.0", "obsWebSocketVersion": "5.5.0"}
+        if request_type == "GetStreamStatus":
+            return True, 100, {"outputActive": self.streaming, "outputDuration": 5000}
+        if request_type == "GetRecordStatus":
+            return True, 100, {"outputActive": self.recording, "outputPaused": False,
+                               "outputDuration": 7000}
+        if request_type == "GetVirtualCamStatus":
+            return True, 100, {"outputActive": False}
+        if request_type == "GetReplayBufferStatus":
+            return True, 100, {"outputActive": False}
+        if request_type == "GetStudioModeEnabled":
+            return True, 100, {"studioModeEnabled": False}
+        if request_type == "GetCurrentProgramScene":
+            return True, 100, {"sceneName": self.scene}
+        if request_type == "GetSceneList":
+            return True, 100, {"scenes": [{"sceneName": "Game"}, {"sceneName": "Chat"}]}
+        if request_type == "GetSceneItemList":
+            return True, 100, {"sceneItems": [
+                {"sceneItemId": 1, "sourceName": "Camera", "sceneItemEnabled": True},
+                {"sceneItemId": 2, "sourceName": "Overlay", "sceneItemEnabled": False},
+            ]}
+        if request_type == "GetInputList":
+            return True, 100, {"inputs": [
+                {"inputName": "Mic/Aux", "inputKind": "pulse_input_capture"},
+                {"inputName": "Desktop Audio", "inputKind": "pulse_output_capture"},
+                {"inputName": "Camera", "inputKind": "v4l2_input"},
+            ]}
+        if request_type == "GetInputMute":
+            if data.get("inputName") == "Camera":
+                return False, 600, {}
+            return True, 100, {"inputMuted": data.get("inputName") == "Mic/Aux"}
+        if request_type == "GetInputVolume":
+            if data.get("inputName") == "Camera":
+                return False, 600, {}
+            return True, 100, {"inputVolumeMul": 0.5, "inputVolumeDb": -6.0}
+        if request_type == "GetSceneTransitionList":
+            return True, 100, {"transitions": [{"transitionName": "Fade"},
+                                                {"transitionName": "Cut"}],
+                               "currentSceneTransitionName": "Fade"}
+        if request_type == "GetCurrentSceneTransition":
+            return True, 100, {"transitionName": "Fade", "transitionDuration": 300}
+        if request_type == "GetStats":
+            return True, 100, {"activeFps": 60.0, "cpuUsage": 4.5,
+                               "renderSkippedFrames": 0, "renderTotalFrames": 100}
+        if request_type == "StartStream":
+            self.streaming = True
+            self.calls.append(("StartStream", data))
+            return True, 100, {}
+        if request_type == "StopStream":
+            self.streaming = False
+            self.calls.append(("StopStream", data))
+            return True, 100, {}
+        if request_type == "SetCurrentProgramScene":
+            self.scene = data.get("sceneName", self.scene)
+            self.calls.append(("SetCurrentProgramScene", data))
+            return True, 100, {}
+        if request_type == "SetSceneItemEnabled":
+            self.calls.append(("SetSceneItemEnabled", data))
+            return True, 100, {}
+        if request_type == "SetInputMute":
+            self.calls.append(("SetInputMute", data))
+            return True, 100, {}
+        if request_type == "SetCurrentSceneTransition":
+            self.calls.append(("SetCurrentSceneTransition", data))
+            return True, 100, {}
+        return True, 100, {}
+
+
+class ObsTests(TempHome):
+    def setUp(self):
+        super().setUp()
+        self.obs = FakeObsServer(password="obs-pass").start()
+        self.config_path = self.write("obs-studio/plugin_config/obs-websocket/config.json",
+                                      json.dumps({"server_enabled": True, "auth_required": True,
+                                                  "server_port": self.obs.port,
+                                                  "server_password": "obs-pass"}))
+        self.settings = {"obs": {"enabled": True}}
+        self.patches = [
+            mock.patch.object(M._MOD_OBS, "load_settings", side_effect=lambda: self.settings),
+            mock.patch.dict(os.environ, {"OBS_WEBSOCKET_CONFIG": self.config_path}),
+            mock.patch.object(M._MOD_OBS, "OBS", M._MOD_OBS.ObsControl()),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self.patches):
+            patch.stop()
+        self.obs.close()
+        super().tearDown()
+
+    def test_websocket_helpers(self):
+        O = M._MOD_OBS
+        self.assertEqual(O.ws_accept_key("dGhlIHNhbXBsZSBub25jZQ=="),
+                         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        import base64 as b64
+        import hashlib as hl
+        secret = b64.b64encode(hl.sha256(b"passsalt").digest())
+        expected = b64.b64encode(hl.sha256(secret + b"challenge").digest()).decode()
+        self.assertEqual(O.obs_auth_response("pass", "salt", "challenge"), expected)
+        self.assertEqual(O.obs_hello_auth({"authentication": {"salt": "salt",
+                                                              "challenge": "challenge"}}, "pass"),
+                         expected)
+        self.assertEqual(O.obs_hello_auth({}, "pass"), "")
+        # Client frames are masked; a masked frame parses back to its payload.
+        frame = O.ws_frame('{"a":1}')
+        self.assertTrue(frame[1] & 0x80)
+        self.assertEqual(frame[0], 0x81)
+
+    def test_config_is_read_from_obs_own_file_and_settings(self):
+        O = M._MOD_OBS
+        config = O.read_obs_config()
+        self.assertTrue(config["serverEnabled"])
+        self.assertEqual(config["port"], self.obs.port)
+        self.assertEqual(config["password"], "obs-pass")
+        self.settings = {"obs": {"enabled": True, "port": 4456, "password": "override"}}
+        config = O.read_obs_config()
+        self.assertEqual(config["port"], 4456)
+        self.assertEqual(config["password"], "override")
+
+    def test_snapshot_reports_live_state_scenes_sources_and_audio(self):
+        O = M._MOD_OBS
+        state = O.OBS.snapshot(force=True)
+        self.assertTrue(state["available"], state.get("error"))
+        self.assertEqual(state["obsVersion"], "31.1.0")
+        self.assertFalse(state["streaming"])
+        self.assertEqual(state["scene"], "Game")
+        self.assertEqual([s["name"] for s in state["scenes"]], ["Game", "Chat"])
+        self.assertEqual([(s["name"], s["visible"]) for s in state["sources"]],
+                         [("Camera", True), ("Overlay", False)])
+        # Only audio-capable inputs are listed, with mute and volume.
+        self.assertEqual([(i["name"], i["mute"], i["volume"]) for i in state["inputs"]],
+                         [("Mic/Aux", True, 50.0), ("Desktop Audio", False, 50.0)])
+        self.assertEqual(state["transition"], "Fade")
+        self.assertEqual(state["transitionDuration"], 300)
+        self.assertEqual(state["fps"], 60.0)
+
+    def test_stream_actions_and_confirmation_for_stopping(self):
+        O = M._MOD_OBS
+        ok, error, state = O.OBS.act({"action": "stream_start"})
+        self.assertTrue(ok, error)
+        self.assertTrue(state["streaming"])
+        # Stopping a stream needs the phone's confirmation dialog.
+        ok, error, state = O.OBS.act({"action": "stream_stop"})
+        self.assertFalse(ok)
+        self.assertEqual(error, "confirmation required")
+        self.assertTrue(state["streaming"])
+        self.assertNotIn("StopStream", [c[0] for c in self.obs.calls])
+        ok, error, state = O.OBS.act({"action": "stream_stop", "confirm": True})
+        self.assertTrue(ok, error)
+        self.assertFalse(state["streaming"])
+
+    def test_scene_source_transition_and_audio_actions(self):
+        O = M._MOD_OBS
+        ok, error, state = O.OBS.act({"action": "scene", "name": "Chat"})
+        self.assertTrue(ok, error)
+        self.assertEqual(state["scene"], "Chat")
+        ok, error, state = O.OBS.act({"action": "source_visible", "name": "Overlay", "visible": True})
+        self.assertTrue(ok, error)
+        self.assertIn(("SetSceneItemEnabled", {"sceneName": "Chat", "sceneItemId": 2,
+                                               "sceneItemEnabled": True}), self.obs.calls)
+        ok, error, _ = O.OBS.act({"action": "source_visible", "name": "Nope", "visible": True})
+        self.assertFalse(ok)
+        self.assertEqual(error, "source not found in the current scene")
+        ok, error, _ = O.OBS.act({"action": "input_mute", "name": "Mic/Aux", "mute": False})
+        self.assertTrue(ok, error)
+        self.assertIn(("SetInputMute", {"inputName": "Mic/Aux", "inputMuted": False}), self.obs.calls)
+        ok, error, _ = O.OBS.act({"action": "transition", "name": "Cut"})
+        self.assertTrue(ok, error)
+        self.assertIn(("SetCurrentSceneTransition", {"transitionName": "Cut"}), self.obs.calls)
+        ok, error, _ = O.OBS.act({"action": "bogus"})
+        self.assertFalse(ok)
+        self.assertEqual(error, "unknown action")
+
+    def test_brief_reports_only_live_flags(self):
+        O = M._MOD_OBS
+        ok, error, _ = O.OBS.act({"action": "stream_start"})
+        self.assertTrue(ok, error)
+        brief = O.OBS.brief(force=True)
+        self.assertEqual(brief["streaming"], True)
+        self.assertIn("streamDuration", brief)
+        self.assertNotIn("scenes", brief)
+        self.assertNotIn("inputs", brief)
+
+    def test_enabling_websocket_creates_config_and_password(self):
+        O = M._MOD_OBS
+        with mock.patch.dict(os.environ, {"OBS_WEBSOCKET_CONFIG":
+                                          self.write("empty-obs/ws.json", "{}")}):
+            changed, error = O.ensure_obs_websocket_enabled()
+            self.assertTrue(changed)
+            self.assertEqual(error, "")
+            config = O.read_obs_config()
+            self.assertTrue(config["serverEnabled"])
+            self.assertTrue(config["password"])
+            self.assertEqual(config["port"], O.DEFAULT_PORT)
+            changed, error = O.ensure_obs_websocket_enabled()
+            self.assertFalse(changed)
+            self.assertEqual(error, "")
+
+    def test_obs_control_is_off_until_enabled_and_wrong_password_is_reported(self):
+        O = M._MOD_OBS
+        self.settings = {}
+        state = O.OBS.snapshot(force=True)
+        self.assertFalse(state["available"])
+        self.assertIn("obs on", state["error"])
+        self.settings = {"obs": {"enabled": True}}
+        self.obs.password = "other"
+        O.OBS._drop()
+        state = O.OBS.snapshot(force=True)
+        self.assertFalse(state["available"])
+        self.assertTrue(state["error"])
 
 
 if __name__ == "__main__":

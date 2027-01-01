@@ -318,6 +318,27 @@ bağlantı üzerinden yayınlar — adb yok, scrcpy yok.
   bağlantının etkin olduğunu doğrular. FPS kurulumu `autostart.lua` dosyasını
   özel geçici dosyalarla atomik olarak düzenler ve sembolik bağlı dosyayı hedefine
   izler, böylece dotfile ile yönetilen yapılandırma bağlı kalır.
+- **OBS Studio kontrolü**: kumanda sayfası başlığındaki OBS simgesi, OBS'nin
+  kendi `obs-websocket` v5 sunucusu (`127.0.0.1:4455`, yalnız yerel arayüz;
+  parola OBS'nin `obs-websocket/config.json` dosyasından okunur, eklenti
+  ayarlarındaki `obs` ile isteğe bağlı geçersiz kılınabilir) üzerinden çalışan
+  yerel **OBS Studio** sayfasını açar. OBS kontrolü **isteğe bağlıdır**:
+  bilgisayarda `omarchy-remote obs on` çalıştırın (OBS yapılandırmasında
+  WebSocket sunucusunu açar, parola yoksa üretir — OBS'yi yeniden başlatın) ve
+  telefona `omarchy-remote perms <telefon> allow obs_control` iznini verin
+  (varsayılan kapalı). Sayfa yayın ve kayıt rozetlerini geçen süreyle (ve
+  duraklatma durumuyla), yayını ve kaydı başlatmayı/durdurmayı (durdurma
+  telefonda onay ister, bilgisayar onaysız durdurmayı reddeder), kaydı
+  duraklatmayı, sanal kamerayı, tekrar tamponunu kaydetmeyi/başlatmayı, program
+  ve önizleme sahneleriyle stüdyo modunu ve geçiş tetiklemeyi, sahne
+  değiştirmeyi (stüdyo modunda uzun basma önizleme seçer), geçerli program
+  sahnesindeki kaynakların görünürlüğünü, ses girişlerinin susturma ve ses
+  düzeyini, sahne geçişini ve süresini, OBS FPS/CPU/atlanan kare
+  istatistiklerini gösterir. Oyun çalışırken ikinci ekran, süreyle birlikte bir
+  **LIVE/REC** etiketi gösterir ve bu etiket aynı sayfayı açar. OBS çalışmıyor,
+  WebSocket sunucusu kapalı veya telefonda `obs_control` yoksa sayfa ne
+  yapılacağını söyler. `omarchy-remote obs status` canlı durumu terminalden
+  yazdırır.
 - **Kilitle ve sunum**: telefonun **present** düğmesi (eylem satırındaki ekran
   simgesi) bir sayfa açar: **Lock computer** (bu oturumu Omarchy'nin yaptığı gibi
   kilitler: `omarchy-system-lock`, yedek `loginctl lock-session` / `hyprlock`),
@@ -523,15 +544,18 @@ oradan seçersiniz.
   - `bluetooth_forget` — Bluetooth sayfası bu bilgisayardan eşleşmiş bir cihazı
     kaldırabilir (bağlan/kes ve tarama kullanılabilir kalır);
   - `apps_launch` — Apps sayfası bu bilgisayarın başlatıcısından bir uygulama
-    açabilir (varsayılan açık, reddedilebilir).
+    açabilir (varsayılan açık, reddedilebilir);
+  - `obs_control` — OBS sayfası obs-websocket üzerinden OBS Studio'yu
+    yönetebilir (sahne değiştir, kaynakları aç/kapat, sustur/ses değiştir, yayın
+    ve kaydı başlat/durdur; varsayılan kapalı).
   Telefon kendi yeteneklerini `/api/state` içinde görür; reddedilen bir eylem HTTP
   403 `permission required: <ad>` döner ve telefon yapmak yerine bir bildirim
   gösterir. İzinleri yalnız bilgisayarın kendi bar istemcisi değiştirebilir
   (`POST /api/device/permissions`), böylece eşleşmiş bir telefon kendi izinlerini
   genişletemez.
-- **Telefonda onay**: eşleşmeyi kaldırma, sistem güncellemesi başlatma ve bir
-  Bluetooth cihazını unutma işlemleri, bilgisayarda bir şey olmadan önce telefonda
-  "emin misiniz?" diye sorar.
+- **Telefonda onay**: eşleşmeyi kaldırma, sistem güncellemesi başlatma, bir
+  Bluetooth cihazını unutma ve OBS yayınını veya kaydını durdurma işlemleri,
+  bilgisayarda bir şey olmadan önce telefonda "emin misiniz?" diye sorar.
 - **Tehdit modeli, kısaca**: bu eklenti eşleşmiş bir telefona kontrol için
   (işaretçi, klavye, medya, pano, bildirimler, dosyalar, aynalama, sunum) klavye
   başındaki biriyle aynı güveni ve yukarıdaki eylemler için açık, geri alınabilir

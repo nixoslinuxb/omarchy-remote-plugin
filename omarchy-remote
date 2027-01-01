@@ -59,15 +59,17 @@ import omarchy_icons as _MOD_ICONS  # noqa: E402
 import omarchy_media as _MOD_MEDIA  # noqa: E402
 import omarchy_devices as _MOD_DEVICES  # noqa: E402
 import omarchy_bar as _MOD_BAR  # noqa: E402
+import omarchy_obs as _MOD_OBS  # noqa: E402
 from omarchy_icons import *  # noqa: E402,F401,F403
 from omarchy_media import *  # noqa: E402,F401,F403
 from omarchy_devices import *  # noqa: E402,F401,F403
 from omarchy_bar import *  # noqa: E402,F401,F403
+from omarchy_obs import *  # noqa: E402,F401,F403
 
 # `import *` skips names with a leading underscore; the service's own helpers
 # (`_read_icon_file`, `_set_weather_unit`, `_run_command`, ...) are part of its
 # surface for the rest of this file and for its tests.
-for _module in (_MOD_ICONS, _MOD_MEDIA, _MOD_DEVICES, _MOD_BAR):
+for _module in (_MOD_ICONS, _MOD_MEDIA, _MOD_DEVICES, _MOD_BAR, _MOD_OBS):
     for _name in dir(_module):
         if _name.startswith("_") and not _name.startswith("__"):
             globals()[_name] = getattr(_module, _name)
@@ -4601,7 +4603,18 @@ class Handler(BaseHTTPRequestHandler):
                 data["history"] = game_history_record(data, fps)
             else:
                 data["history"] = game_history()
+            # The game second screen shows a LIVE/REC chip while OBS is on.
+            if device_has_perm(self.device, "obs_control"):
+                data["obs"] = OBS.brief()
             return self._send(200, data)
+        if path == "/api/obs":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            return self._send(200, {
+                "obs": OBS.snapshot(),
+                "permission": device_has_perm(self.device, "obs_control"),
+                "configured": obs_configured(),
+            })
         if path == "/api/bar":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
@@ -5735,6 +5748,12 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=shutdown_soon, daemon=True).start()
             return
 
+        if path == "/api/obs/action":
+            if not self._require_perm("obs_control"):
+                return
+            ok, error, state = OBS.act(body)
+            code = 200 if ok else (409 if error == "confirmation required" else 502)
+            return self._send(code, {"ok": ok, "error": error or None, "obs": state})
         if path == "/api/present":
             action = str(body.get("action") or "")
             if action == "lock":
@@ -6737,6 +6756,42 @@ def cmd_weather(args):
     return 0
 
 
+def cmd_obs(args):
+    settings = load_settings()
+    if args.action in ("on", "off"):
+        obs = settings.get("obs") if isinstance(settings.get("obs"), dict) else {}
+        obs["enabled"] = args.action == "on"
+        settings["obs"] = obs
+        try:
+            save_settings(settings)
+        except OSError as error:
+            print(f"cannot save settings: {error}")
+            return 1
+        if args.action == "on":
+            changed, error = ensure_obs_websocket_enabled()
+            if error:
+                print(f"phone OBS page: on (could not enable OBS WebSocket: {error})")
+                return 1
+            config = read_obs_config()
+            print(f"phone OBS page: on")
+            print(f"obs-websocket server: {'enabled now' if changed else 'already enabled'} "
+                  f"on {config['host']}:{config['port']}"
+                  + ("" if not changed else " (restart OBS to pick it up)"))
+        else:
+            print("phone OBS page: off")
+        return 0
+    state = OBS.snapshot(force=True)
+    if not state.get("available"):
+        print(f"obs: unavailable ({state.get('error', 'unknown')})")
+        return 1
+    live = "LIVE" if state.get("streaming") else "idle"
+    rec = "REC" if state.get("recording") else "idle"
+    print(f"obs {state.get('obsVersion', '?')}  stream={live} record={rec} "
+          f"vcam={'on' if state.get('virtualCam') else 'off'} scene={state.get('scene', '')!r}")
+    print(f"fps={state.get('fps', 0)} cpu={state.get('cpu', 0)}%")
+    return 0
+
+
 def cmd_fps(args):
     settings = load_settings()
     if args.action in ("on", "off"):
@@ -6841,6 +6896,10 @@ def main(argv):
     weather_parser.add_argument("action", nargs="?", default="status",
                                 choices=["on", "off", "status"],
                                 help="allow the phone's Weather page to fetch forecasts through this computer")
+    obs_parser = sub.add_parser("obs")
+    obs_parser.add_argument("action", nargs="?", default="status",
+                            choices=["on", "off", "status"],
+                            help="opt in/out of the phone's OBS Studio page (obs-websocket on loopback)")
     args = parser.parse_args(argv)
 
     if args.cmd in (None, "start"):
@@ -6871,6 +6930,8 @@ def main(argv):
         return cmd_fps(args)
     if args.cmd == "weather":
         return cmd_weather(args)
+    if args.cmd == "obs":
+        return cmd_obs(args)
     if args.cmd == "perms":
         return cmd_perms(args)
     parser.print_help()
@@ -6892,6 +6953,7 @@ _MOD_DEVICES.phone_devices = phone_devices
 _MOD_BAR.STATS = STATS
 _MOD_BAR.Stats = Stats
 _MOD_BAR.load_settings = load_settings
+_MOD_OBS.load_settings = load_settings
 _MOD_BAR.set_volume = set_volume
 _MOD_BAR.volume_state = volume_state
 _MOD_BAR.wpctl = wpctl

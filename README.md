@@ -333,6 +333,25 @@ the paired connection — no adb, no scrcpy.
   `nmcli`'s exit status and confirms the connection became active. The FPS setup edits `autostart.lua` atomically through exclusive
   temporary files and follows a symlinked file to its target, so a
   dotfile-managed configuration stays linked.
+- **OBS Studio control**: the OBS icon in the remote header opens a native
+  **OBS Studio** page backed by OBS's own `obs-websocket` v5 server on
+  `127.0.0.1:4455` (loopback only; the password is read from OBS's
+  `obs-websocket/config.json`, with an optional `obs` override in the plugin
+  settings). OBS control is **opt-in**: run `omarchy-remote obs on` on this
+  computer (turns the WebSocket server on in OBS's config, creating a password
+  if it has none — restart OBS to pick it up) and grant the phone
+  `omarchy-remote perms <phone> allow obs_control` (off by default). The page
+  shows live/recording badges with elapsed time (and paused state), start/stop
+  stream and recording (stopping asks for confirmation on the phone and the
+  computer refuses an unconfirmed stop), pause recording, virtual camera,
+  replay buffer save/start, studio mode with program/preview scenes and
+  transition trigger, scene switching (long-press previews in studio mode),
+  source visibility in the current program scene, audio input mute and volume,
+  scene transitions and duration, and OBS FPS/CPU/skipped-frame stats. While a
+  game is running the second screen shows a **LIVE/REC** chip with elapsed
+  time that opens the same page. If OBS is not running, its WebSocket server is
+  disabled, or the phone lacks `obs_control`, the page explains what to do.
+  `omarchy-remote obs status` prints the live state from a terminal.
 - **Lock and presentation**: the phone's **present** button (the screen icon in
   the action row) opens a page with **Lock computer** (locks this session the
   way Omarchy does: `omarchy-system-lock`, falling back to `loginctl
@@ -536,14 +555,18 @@ menu so you pick there.
   - `bluetooth_forget` — the Bluetooth page may remove a paired device from
     this computer (connect/disconnect and scanning stay available);
   - `apps_launch` — the Apps page may open an application from this computer's
-    launcher (allowed by default, can be denied).
+    launcher (allowed by default, can be denied);
+  - `obs_control` — the OBS page may control OBS Studio through obs-websocket
+    (switch scenes, toggle sources, mute/change volume, start/stop stream and
+    recording; off by default).
   The phone sees its own capabilities in `/api/state`; a refused action answers
   HTTP 403 `permission required: <name>` and the phone shows a notice instead
   of doing it. Only the computer's own bar client can change permissions
   (`POST /api/device/permissions`), so a paired phone cannot widen its own.
 - **Confirmation on the phone**: removing the pairing, starting a system
-  update, and forgetting a Bluetooth device each ask "are you sure?" on the
-  phone before anything happens on the computer.
+  update, forgetting a Bluetooth device, and stopping an OBS stream or
+  recording each ask "are you sure?" on the phone before anything happens on
+  the computer.
 - **Threat model, in short**: this plugin gives a paired phone the same trust
   as someone at the keyboard for control (pointer, keyboard, media, clipboard,
   notifications, files, mirroring, presentation) and an explicit, revocable

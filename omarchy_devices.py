@@ -40,12 +40,13 @@ DEVICE_ONLINE_SECONDS = 8
 # or change the system are separate permissions the owner grants explicitly on
 # this computer (`omarchy-remote perms <device> allow terminal`). The local
 # bar client is always allowed everything.
-DEVICE_PERMS = ("terminal", "system_update", "bluetooth_forget", "apps_launch")
+DEVICE_PERMS = ("terminal", "system_update", "bluetooth_forget", "apps_launch", "obs_control")
 DEFAULT_PERMS = {
     "terminal": False,
     "system_update": False,
     "bluetooth_forget": False,
     "apps_launch": True,
+    "obs_control": False,
 }
 # (bar widget, action) pairs that need a permission before they run.
 BAR_ACTION_PERMS = {
