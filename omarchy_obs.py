@@ -12,12 +12,16 @@ OBS's own plugin config (or the plugin settings override).
 """
 
 import base64
+import glob
 import hashlib
 import json
 import os
+import re
 import secrets
+import shutil
 import socket
 import struct
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -101,6 +105,213 @@ def ensure_obs_websocket_enabled():
         os.replace(tmp, path)
     except OSError as error:
         return False, str(error)
+    return True, ""
+
+
+PICKER_BINARY = "hyprland-preview-share-picker"
+
+
+def picker_helper_path():
+    """The phone-side picker xdg-desktop-portal-hyprland runs as its picker."""
+    return os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                        "omarchy-obs-picker")
+
+
+def xdph_config_path():
+    override = os.environ.get("XDPH_CONFIG")
+    if override:
+        return override
+    config_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return os.path.join(config_home, "hypr", "xdph.conf")
+
+
+def set_xdph_picker(binary):
+    """Points screencopy:custom_picker_binary at `binary`; returns changed."""
+    path = xdph_config_path()
+    try:
+        with open(path, encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        text = ""
+    pattern = re.compile(r"(?m)^([ \t]*)custom_picker_binary[ \t]*=[ \t]*.*$")
+    if pattern.search(text):
+        new_text = pattern.sub(
+            lambda match: f"{match.group(1)}custom_picker_binary = {binary}",
+            text, count=1)
+    elif re.search(r"(?m)^[ \t]*screencopy[ \t]*\{", text):
+        new_text = re.sub(
+            r"(?m)^([ \t]*screencopy[ \t]*\{[^\n]*\n)",
+            lambda match: match.group(1) + f"    custom_picker_binary = {binary}\n",
+            text, count=1)
+    else:
+        base = text.rstrip("\n")
+        block = ("screencopy {\n    allow_token_by_default = true\n"
+                 f"    custom_picker_binary = {binary}\n}}\n")
+        new_text = (base + "\n" if base else "") + block
+    if new_text == text and os.path.exists(path):
+        return False
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as handle:
+        handle.write(new_text)
+    os.replace(tmp, path)
+    return True
+
+
+def enable_phone_picker():
+    """Makes the portal's source picker ask the phone; returns (changed, error)."""
+    helper = picker_helper_path()
+    if not os.path.isfile(helper):
+        return False, f"picker helper missing: {helper}"
+    try:
+        mode = os.stat(helper).st_mode
+        if not mode & 0o111:
+            os.chmod(helper, mode | 0o755)
+    except OSError as error:
+        return False, str(error)
+    try:
+        return set_xdph_picker(helper), ""
+    except OSError as error:
+        return False, str(error)
+
+
+def disable_phone_picker():
+    """Restores the computer's own picker; returns changed."""
+    try:
+        return set_xdph_picker(PICKER_BINARY)
+    except OSError:
+        return False
+
+
+def phone_picker_enabled():
+    try:
+        with open(xdph_config_path(), encoding="utf-8") as handle:
+            text = handle.read()
+    except OSError:
+        return False
+    return picker_helper_path() in text
+
+
+def restart_hyprland_portal():
+    """The portal reads xdph.conf at start, so reload it after a change."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "restart", "xdg-desktop-portal-hyprland.service"],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=12)
+        if result.returncode == 0:
+            return True, ""
+        return False, (result.stderr or b"").decode("utf-8", "replace").strip()
+    except (OSError, subprocess.SubprocessError) as error:
+        return False, str(error)
+
+
+def obs_scene_files():
+    config_home = os.environ.get("XDG_CONFIG_HOME", os.path.expanduser("~/.config"))
+    return sorted(glob.glob(os.path.join(config_home, "obs-studio", "basic",
+                                         "scenes", "*.json")))
+
+
+def clear_restore_tokens():
+    """Forgets the saved screen-capture choice so OBS asks the picker again.
+
+    Only the PipeWire capture source's RestoreToken is removed; its other
+    settings (ShowCursor, ...) stay. OBS must not be running, otherwise it
+    writes its in-memory token back on exit. Returns the number of files changed.
+    """
+    changed = 0
+    for path in obs_scene_files():
+        try:
+            with open(path, encoding="utf-8") as handle:
+                data = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        touched = False
+        for source in data.get("sources") or []:
+            if not isinstance(source, dict):
+                continue
+            if source.get("id") != "pipewire-screen-capture-source":
+                continue
+            settings = source.get("settings")
+            if isinstance(settings, dict) and settings.pop("RestoreToken", None) is not None:
+                touched = True
+        if not touched:
+            continue
+        try:
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as handle:
+                json.dump(data, handle, indent=4)
+            os.replace(tmp, path)
+            changed += 1
+        except OSError:
+            pass
+    return changed
+
+
+def obs_pids():
+    try:
+        result = subprocess.run(["pgrep", "-x", "obs"], stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(line) for line in result.stdout.split() if line.isdigit()]
+
+
+def _obs_command(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as handle:
+            argv = [part.decode("utf-8", "replace")
+                    for part in handle.read().split(b"\0") if part]
+        if argv:
+            return argv
+    except OSError:
+        pass
+    binary = shutil.which("obs") or "/usr/bin/obs"
+    return [binary, "--minimize-to-tray"]
+
+
+def restart_obs_for_picker(timeout=10.0):
+    """Restarts OBS so its PipeWire capture opens the source picker again.
+
+    OBS's own Open Selector button closes the old portal session and creates a
+    new one right away; xdg-desktop-portal-hyprland can leave that close
+    pending so the new request never reaches the picker. A clean restart has no
+    old session: OBS asks for a source once, the helper forwards that to the
+    phone, and no restore token is sent so the picker is not skipped.
+    Returns (ok, error).
+    """
+    pids = obs_pids()
+    if not pids:
+        return False, "OBS is not running"
+    command = _obs_command(pids[0])
+    for pid in pids:
+        try:
+            os.kill(pid, 15)
+        except OSError:
+            pass
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and obs_pids():
+        time.sleep(0.2)
+    remaining = obs_pids()
+    if remaining:
+        for pid in remaining:
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+        end = time.monotonic() + 3.0
+        while time.monotonic() < end and obs_pids():
+            time.sleep(0.1)
+    if obs_pids():
+        return False, "OBS did not stop"
+    clear_restore_tokens()
+    try:
+        subprocess.Popen(command, stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True, close_fds=True)
+    except OSError as error:
+        return False, f"could not start OBS: {error}"
     return True, ""
 
 
@@ -775,6 +986,10 @@ class ObsControl:
                 self.snapshot(force=True)
         action = str(payload.get("action") or "")
         confirm = bool(payload.get("confirm", False))
+        if action == "picker_choose":
+            ok, error = PICKER.choose(str(payload.get("id") or ""),
+                                      str(payload.get("choice") or ""))
+            return ok, error, self.snapshot(force=True)
         handlers = {
             "stream_start": ("StartStream", lambda p: None),
             "stream_stop": ("StopStream", lambda p: None),
@@ -829,10 +1044,18 @@ class ObsControl:
                     if not names:
                         return False, "no PipeWire capture source in OBS", self.snapshot(force=True)
                     if action == "pick_source":
-                        # The system picker (screen or a single window) opens on
-                        # the computer; the phone cannot answer it.
-                        self._request("PressInputPropertiesButton",
-                                      {"inputName": names[0], "propertyName": "Reload"}, timeout=2.0)
+                        state = self.snapshot(force=True)
+                        if state.get("streaming") or state.get("recording"):
+                            return False, ("Stop streaming or recording before changing "
+                                           "the capture source"), state
+                        # Drop an older pending pick, then restart OBS cleanly so
+                        # the picker opens on the phone (OBS's own Reload hangs
+                        # the portal's previous session close).
+                        PICKER.supersede()
+                        self._drop()
+                        ok, error = restart_obs_for_picker()
+                        if not ok:
+                            return False, error, self.snapshot(force=True)
                         return True, "", self.snapshot(force=True)
                     show = bool(payload.get("on", True))
                     for name in names:
@@ -882,4 +1105,198 @@ class ObsControl:
             return True, "", self.snapshot(force=True)
 
 
+class ObsPicker:
+    """Relays xdg-desktop-portal-hyprland's source picker to the phone.
+
+    The portal runs `omarchy-obs-picker` as its picker. That helper posts the
+    list of outputs, windows and workspaces here, and long-polls for the
+    phone's answer. While a phone has the OBS page open (polling `/api/obs`
+    within the last few seconds) the panel is answered natively on the phone;
+    otherwise, or after a timeout, the helper falls back to the computer's
+    GTK picker. Nothing is accepted unless the choice is one of the offered
+    entries.
+    """
+
+    PHONE_WINDOW = 12.0
+    REQUEST_LIFETIME = 75.0
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.pending = None
+        self.resolved = {}
+        self.last_phone_poll = 0.0
+        self.last_phone_device = ""
+
+    # -- phone presence -----------------------------------------------------
+
+    def note_phone_poll(self, device):
+        with self.lock:
+            self.last_phone_poll = time.monotonic()
+            self.last_phone_device = str(device or "")
+
+    def _recent_phone(self, now=None):
+        now = time.monotonic() if now is None else now
+        return bool(self.last_phone_device) and \
+            now - self.last_phone_poll <= self.PHONE_WINDOW
+
+    # -- helper side --------------------------------------------------------
+
+    @staticmethod
+    def _clean_lists(payload):
+        outputs = []
+        for item in payload.get("outputs") or []:
+            if not isinstance(item, dict) or not item.get("name"):
+                continue
+            try:
+                outputs.append({
+                    "name": str(item["name"]),
+                    "x": int(item.get("x") or 0), "y": int(item.get("y") or 0),
+                    "w": int(item.get("w") or 0), "h": int(item.get("h") or 0),
+                })
+            except (TypeError, ValueError):
+                continue
+        windows = []
+        for item in payload.get("windows") or []:
+            if not isinstance(item, dict) or not item.get("handle"):
+                continue
+            try:
+                windows.append({
+                    "handle": int(item["handle"]),
+                    "class": str(item.get("class") or ""),
+                    "title": str(item.get("title") or ""),
+                })
+            except (TypeError, ValueError):
+                continue
+        workspaces = []
+        for item in payload.get("workspaces") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                workspaces.append({"id": int(item.get("id") or 0),
+                                   "name": str(item.get("name") or "")})
+            except (TypeError, ValueError):
+                continue
+        return outputs, windows, workspaces
+
+    def request(self, payload):
+        """A helper asks for a pick; returns {id} or {useComputer: True}."""
+        with self.lock:
+            now = time.monotonic()
+            self._prune(now)
+            if not obs_configured() or not self._recent_phone(now):
+                return {"useComputer": True}
+            if self.pending is not None:
+                self._resolve(self.pending["id"], {"state": "superseded"})
+            outputs, windows, workspaces = self._clean_lists(payload)
+            if not outputs and not windows and not workspaces:
+                return {"useComputer": True}
+            request_id = secrets.token_hex(8)
+            self.pending = {
+                "id": request_id, "created": now, "event": threading.Event(),
+                "outputs": outputs, "windows": windows, "workspaces": workspaces,
+                "allowToken": bool(payload.get("allowToken", False)),
+            }
+            return {"id": request_id}
+
+    def status(self, request_id, wait=0.0):
+        """The helper's poll: {state: pending|choose|computer|cancel|superseded}."""
+        wait = max(0.0, min(10.0, float(wait or 0.0)))
+        deadline = time.monotonic() + wait
+        while True:
+            with self.lock:
+                now = time.monotonic()
+                self._prune(now)
+                if request_id in self.resolved:
+                    return dict(self.resolved[request_id])
+                pending = self.pending
+                if pending is None or pending["id"] != request_id:
+                    return {"state": "superseded"}
+                if (not self._recent_phone(now)
+                        or now - pending["created"] > self.REQUEST_LIFETIME):
+                    self._resolve(request_id, {"state": "computer"})
+                    return {"state": "computer"}
+                event = pending["event"]
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return {"state": "pending"}
+            event.wait(min(0.5, remaining))
+
+    # -- phone side ---------------------------------------------------------
+
+    def snapshot(self):
+        """The pending offer as the phone sees it, or None."""
+        with self.lock:
+            pending = self.pending
+            if pending is None:
+                return None
+            if not self._recent_phone():
+                self._resolve(pending["id"], {"state": "computer"})
+                return None
+            return {
+                "id": pending["id"],
+                "outputs": [dict(item) for item in pending["outputs"]],
+                "windows": [dict(item) for item in pending["windows"]],
+                "workspaces": [dict(item) for item in pending["workspaces"]],
+            }
+
+    def choose(self, request_id, choice):
+        """Applies the phone's choice; returns (ok, error)."""
+        choice = str(choice or "").strip()
+        with self.lock:
+            pending = self.pending
+            if pending is None or pending["id"] != request_id:
+                return False, "picker request expired"
+            if choice == "computer":
+                self._resolve(request_id, {"state": "computer"})
+                return True, ""
+            if choice == "cancel":
+                self._resolve(request_id, {"state": "cancel"})
+                return True, ""
+            if choice.startswith("screen:"):
+                names = {item["name"] for item in pending["outputs"]}
+                if choice[len("screen:"):] not in names:
+                    return False, "selection not available"
+            elif choice.startswith("window:"):
+                raw = choice[len("window:"):]
+                handles = {str(item["handle"]) for item in pending["windows"]}
+                if raw not in handles:
+                    return False, "selection not available"
+            elif choice.startswith("workspace-id:"):
+                raw = choice[len("workspace-id:"):]
+                ids = {str(item["id"]) for item in pending["workspaces"]}
+                if raw not in ids:
+                    return False, "selection not available"
+            else:
+                return False, "selection not available"
+            self._resolve(request_id, {"state": "choose", "selection": choice})
+            return True, ""
+
+    def supersede(self):
+        """Drops a pending pick (a fresh pick was requested)."""
+        with self.lock:
+            if self.pending is not None:
+                self._resolve(self.pending["id"], {"state": "superseded"})
+
+    def cancel(self):
+        with self.lock:
+            if self.pending is not None:
+                self._resolve(self.pending["id"], {"state": "cancel"})
+
+    def _resolve(self, request_id, result):
+        self.resolved[request_id] = result
+        if self.pending is not None and self.pending["id"] == request_id:
+            event = self.pending["event"]
+            self.pending = None
+            event.set()
+
+    def _prune(self, now):
+        if len(self.resolved) <= 8:
+            return
+        # resolved entries are only kept long enough for a retrying helper to
+        # see its result; the rest can go.
+        for key in list(self.resolved)[:-8]:
+            del self.resolved[key]
+
+
 OBS = ObsControl()
+PICKER = ObsPicker()

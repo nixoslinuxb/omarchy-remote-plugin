@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Source picker for xdg-desktop-portal-hyprland that asks the phone.
+
+The portal runs this program instead of hyprland-preview-share-picker when
+`omarchy-remote obs on` points screencopy:custom_picker_binary at it. It reads
+the same environment lists (outputs, windows, workspaces), hands them to the
+local omarchy-remote service, and waits for the phone's OBS page to choose.
+The choice is printed in the portal's `[SELECTION]` format.
+
+If no phone has the OBS page open, or the phone does not answer before the
+deadline, it replaces itself with the computer's normal picker so selecting a
+source on the computer always keeps working.
+"""
+
+import json
+import os
+import ssl
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+FALLBACK_PICKER = "hyprland-preview-share-picker"
+WAIT_SECONDS = 75.0
+
+
+def parse_outputs(raw):
+    """`<len>:<name>:<x>:<y>:<w>:<h>;` entries -> list of dicts."""
+    data = (raw or "").encode("utf-8")
+    outputs = []
+    index = 0
+    while index < len(data):
+        colon = data.find(b":", index)
+        if colon < 0:
+            break
+        try:
+            name_len = int(data[index:colon])
+        except ValueError:
+            break
+        start = colon + 1
+        name = data[start:start + name_len].decode("utf-8", "replace")
+        cursor = start + name_len
+        if data[cursor:cursor + 1] != b":":
+            break
+        end = data.find(b";", cursor)
+        if end < 0:
+            end = len(data)
+        fields = data[cursor + 1:end].split(b":")
+        index = end + 1
+        if len(fields) < 4 or not name:
+            continue
+        try:
+            x, y, w, h = (int(value) for value in fields[:4])
+        except ValueError:
+            continue
+        outputs.append({"name": name, "x": x, "y": y, "w": w, "h": h})
+    return outputs
+
+
+def parse_windows(raw):
+    """`<handle>[HC>]<class>[HT>]<title>[HE>]<area>[HA>]` entries."""
+    data = raw or ""
+    windows = []
+    position = 0
+    while position < len(data):
+        start = data.find("[HC>]", position)
+        if start < 0:
+            break
+        handle_text = data[position:start]
+        class_end = data.find("[HT>]", start + 5)
+        if class_end < 0:
+            break
+        window_class = data[start + 5:class_end]
+        title_end = data.find("[HE>]", class_end + 5)
+        if title_end < 0:
+            break
+        title = data[class_end + 5:title_end]
+        area_end = data.find("[HA>]", title_end + 5)
+        if area_end < 0:
+            break
+        position = area_end + 5
+        try:
+            handle = int(handle_text)
+        except ValueError:
+            continue
+        windows.append({"handle": handle, "class": window_class, "title": title})
+    return windows
+
+
+def parse_workspaces(raw):
+    """V3 workspace list: `<id>[HN>]<len>:<name>[HM>]... [HE>]`."""
+    data = (raw or "").encode("utf-8")
+    workspaces = []
+    position = 0
+    while position < len(data):
+        marker = data.find(b"[HN>]", position)
+        if marker < 0:
+            break
+        try:
+            workspace_id = int(data[position:marker])
+        except ValueError:
+            break
+        part_end = data.find(b"[HM>]", marker + 5)
+        if part_end < 0:
+            break
+        part = data[marker + 5:part_end]
+        colon = part.find(b":")
+        name_bytes = part[colon + 1:] if colon >= 0 else part
+        try:
+            name_len = int(part[:colon]) if colon >= 0 else len(name_bytes)
+        except ValueError:
+            name_len = len(name_bytes)
+        name = name_bytes[:name_len].decode("utf-8", "replace")
+        end = data.find(b"[HE>]", part_end + 5)
+        if end < 0:
+            break
+        position = end + 5
+        workspaces.append({"id": workspace_id, "name": name})
+    return workspaces
+
+
+def service_endpoint():
+    runtime = os.environ.get("XDG_RUNTIME_DIR", "/tmp")
+    root = os.path.join(runtime, "omarchy-remote")
+    try:
+        with open(os.path.join(root, "state.json"), encoding="utf-8") as handle:
+            state = json.load(handle)
+        with open(os.path.join(root, "token"), encoding="utf-8") as handle:
+            token = handle.read().strip()
+    except (OSError, ValueError):
+        return None, ""
+    base = str(state.get("url") or "").rstrip("/")
+    if not base or not token:
+        return None, ""
+    return base, token
+
+
+def call(base, token, path, payload=None, timeout=6.0):
+    headers = {"X-Token": token}
+    data = None
+    if payload is not None:
+        data = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(
+        base + path, data=data, headers=headers,
+        method="POST" if payload is not None else "GET")
+    context = ssl._create_unverified_context()
+    with urllib.request.urlopen(request, context=context, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8") or "{}")
+
+
+def fallback_to_computer():
+    picker = os.environ.get("OMARCHY_OBS_PICKER_FALLBACK", FALLBACK_PICKER)
+    try:
+        os.execvpe(picker, [picker] + sys.argv[1:], os.environ)
+    except OSError:
+        return 1
+
+
+def main():
+    outputs = parse_outputs(os.environ.get("XDPH_OUTPUT_SHARING_LIST", ""))
+    windows = parse_windows(os.environ.get("XDPH_WINDOW_SHARING_LIST", ""))
+    workspaces = parse_workspaces(os.environ.get("XDPH_WORKSPACE_SHARING_LIST_V3", ""))
+    allow_token = "--allow-token" in sys.argv[1:]
+    if not outputs and not windows and not workspaces:
+        return fallback_to_computer()
+
+    base, token = service_endpoint()
+    if not base:
+        return fallback_to_computer()
+    try:
+        reply = call(base, token, "/api/obs/picker/request", {
+            "outputs": outputs, "windows": windows,
+            "workspaces": workspaces, "allowToken": allow_token,
+        })
+    except Exception:
+        return fallback_to_computer()
+    request_id = str(reply.get("id") or "")
+    if reply.get("useComputer") or not request_id:
+        return fallback_to_computer()
+
+    deadline = time.monotonic() + WAIT_SECONDS
+    failures = 0
+    while time.monotonic() < deadline:
+        try:
+            status = call(
+                base, token,
+                "/api/obs/picker/wait?id=" + urllib.parse.quote(request_id) + "&timeout=8",
+                timeout=13.0)
+            failures = 0
+        except Exception:
+            failures += 1
+            if failures >= 6:
+                return fallback_to_computer()
+            time.sleep(0.3)
+            continue
+        state = str(status.get("state") or "")
+        if state == "pending":
+            continue
+        if state == "choose":
+            selection = str(status.get("selection") or "")
+            if not selection:
+                return fallback_to_computer()
+            flag = "r" if allow_token else ""
+            sys.stdout.write(f"[SELECTION]{flag}/{selection}\n")
+            sys.stdout.flush()
+            return 0
+        if state == "cancel":
+            return 0
+        if state == "superseded":
+            return 0
+        # "computer" (or anything unexpected): the computer's own picker.
+        return fallback_to_computer()
+    return fallback_to_computer()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

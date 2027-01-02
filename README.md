@@ -347,10 +347,17 @@ the paired connection — no adb, no scrcpy.
   replay buffer save/start, studio mode with program/preview scenes and
   transition trigger, scene switching (long-press previews in studio mode),
   source visibility in the current program scene, the screen capture's cursor
-  toggle and a **picker** button (OBS's PipeWire capture lets the computer's
-  system picker choose the whole desktop, one window, or a region; that picker
-  opens on the computer's screen and is answered there), audio input mute and
-  volume, scene transitions and duration, and OBS FPS/CPU/skipped-frame stats. While a
+  toggle and a **picker** button. `omarchy-remote obs on` points
+  xdg-desktop-portal-hyprland's source picker at `omarchy-obs-picker` (in this
+  plugin directory): the picker asks the phone, so the OBS page shows a native
+  **Choose what to capture** panel with the computer's screens, open windows and
+  workspaces; the chosen screen or window becomes the capture source right away,
+  and **Region on computer** hands that one request to the computer's GTK picker.
+  The phone panel appears only while the OBS page is polling, and falls back to
+  the computer picker if no phone answers. Picking a source restarts OBS (it is
+  refused while streaming or recording) so no stale portal session blocks the
+  picker, and the saved restore token is cleared so OBS asks again. Audio input
+  mute and volume, scene transitions and duration, and OBS FPS/CPU/skipped-frame stats. While a
   game is running the second screen shows a **LIVE/REC** chip with elapsed
   time that opens the same page. If OBS is not running, its WebSocket server is
   disabled, or the phone lacks `obs_control`, the page explains what to do.

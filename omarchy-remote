@@ -4614,11 +4614,28 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/obs":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
+            allowed = device_has_perm(self.device, "obs_control")
+            if allowed:
+                # While the OBS page polls, a source picker opens on the phone
+                # instead of the computer.
+                PICKER.note_phone_poll(self.device)
             return self._send(200, {
                 "obs": OBS.snapshot(),
-                "permission": device_has_perm(self.device, "obs_control"),
+                "permission": allowed,
                 "configured": obs_configured(),
+                "picker": PICKER.snapshot() if allowed else None,
             })
+        if path == "/api/obs/picker/wait":
+            if not self._require_auth(query):
+                return self._send(401, {"error": "unauthorized"})
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "local client only"})
+            request_id = (query.get("id") or [""])[0]
+            try:
+                wait = float((query.get("timeout") or ["0"])[0])
+            except (TypeError, ValueError):
+                wait = 0.0
+            return self._send(200, PICKER.status(request_id, wait))
         if path == "/api/bar":
             if not self._require_auth(query):
                 return self._send(401, {"error": "unauthorized"})
@@ -5752,17 +5769,27 @@ class Handler(BaseHTTPRequestHandler):
             threading.Thread(target=shutdown_soon, daemon=True).start()
             return
 
+        if path == "/api/obs/picker/request":
+            # The portal's picker helper runs as this user and uses the local
+            # client's token; a paired phone must not invent picker offers.
+            if self.device != LOCAL_DEVICE:
+                return self._send(403, {"error": "local client only"})
+            return self._send(200, PICKER.request(body))
         if path == "/api/obs/action":
             if not self._require_perm("obs_control"):
                 return
             ok, error, state = OBS.act(body)
             code = 200 if ok else (409 if error == "confirmation required" else 502)
+            allowed = device_has_perm(self.device, "obs_control")
+            if allowed:
+                PICKER.note_phone_poll(self.device)
             # The phone replaces its page state with this reply, so it needs
             # the same permission/configured flags as GET /api/obs.
             return self._send(code, {
                 "ok": ok, "error": error or None, "obs": state,
-                "permission": device_has_perm(self.device, "obs_control"),
+                "permission": allowed,
                 "configured": obs_configured(),
+                "picker": PICKER.snapshot() if allowed else None,
             })
         if path == "/api/present":
             action = str(body.get("action") or "")
@@ -6787,8 +6814,28 @@ def cmd_obs(args):
             print(f"obs-websocket server: {'enabled now' if changed else 'already enabled'} "
                   f"on {config['host']}:{config['port']}"
                   + ("" if not changed else " (restart OBS to pick it up)"))
+            picker_changed, picker_error = enable_phone_picker()
+            if picker_error:
+                print(f"source picker: could not set up the phone picker: {picker_error}")
+                return 1
+            if picker_changed:
+                ok, portal_error = restart_hyprland_portal()
+                print("source picker: phone (the OBS Open Selector opens on the phone; "
+                      "region selection stays on the computer)")
+                if not ok:
+                    print(f"source picker: restart xdg-desktop-portal-hyprland manually ({portal_error})")
+                else:
+                    print("source picker: restarted xdg-desktop-portal-hyprland"
+                          + (" — restart OBS to reopen its capture" if changed else ""))
+            else:
+                print("source picker: phone")
         else:
+            picker_changed = disable_phone_picker()
+            if picker_changed:
+                restart_hyprland_portal()
             print("phone OBS page: off")
+            if picker_changed:
+                print("source picker: computer picker restored")
         return 0
     state = OBS.snapshot(force=True)
     if not state.get("available"):
@@ -6798,7 +6845,8 @@ def cmd_obs(args):
     rec = "REC" if state.get("recording") else "idle"
     print(f"obs {state.get('obsVersion', '?')}  stream={live} record={rec} "
           f"vcam={'on' if state.get('virtualCam') else 'off'} scene={state.get('scene', '')!r}")
-    print(f"fps={state.get('fps', 0)} cpu={state.get('cpu', 0)}%")
+    print(f"fps={state.get('fps', 0)} cpu={state.get('cpu', 0)}%  "
+          f"source picker={'phone' if phone_picker_enabled() else 'computer'}")
     return 0
 
 

@@ -912,6 +912,140 @@ class FastInputBuildTests(TempHome):
         self.assertIn("javac", error)
 
 
+class ObsPickerTests(TempHome):
+    """The phone-side source picker relay (ObsPicker) and the helper parsers."""
+
+    def setUp(self):
+        super().setUp()
+        self.O = M._MOD_OBS
+        self.picker = self.O.ObsPicker()
+        self.patches = [
+            mock.patch.object(self.O, "obs_configured", return_value=True),
+        ]
+        for patch in self.patches:
+            patch.start()
+
+    def tearDown(self):
+        for patch in reversed(self.patches):
+            patch.stop()
+        super().tearDown()
+
+    def test_helper_parsers_match_the_portal_formats(self):
+        import importlib.util
+        from importlib.machinery import SourceFileLoader
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "omarchy-obs-picker")
+        loader = SourceFileLoader("omarchy_obs_picker_test", path)
+        spec = importlib.util.spec_from_loader("omarchy_obs_picker_test", loader)
+        helper = importlib.util.module_from_spec(spec)
+        loader.exec_module(helper)
+        self.assertEqual(helper.parse_outputs("4:DP-2:0:0:3440:1440;2:HD:1:0:1920:1080;"), [
+            {"name": "DP-2", "x": 0, "y": 0, "w": 3440, "h": 1440},
+            {"name": "HD", "x": 1, "y": 0, "w": 1920, "h": 1080},
+        ])
+        self.assertEqual(helper.parse_windows("123[HC>]helium[HT>]Title[HE>]0[HA>]"), [
+            {"handle": 123, "class": "helium", "title": "Title"},
+        ])
+        self.assertEqual(helper.parse_workspaces("1[HN>]1:1[HM>]0:[HE>]"), [
+            {"id": 1, "name": "1"},
+        ])
+        self.assertEqual(helper.parse_outputs(""), [])
+        self.assertEqual(helper.parse_windows(""), [])
+        self.assertEqual(helper.parse_workspaces(""), [])
+
+    def test_xdph_conf_points_at_the_helper_and_restores(self):
+        conf = self.write("hypr/xdph.conf",
+                          "screencopy {\n    allow_token_by_default = true\n"
+                          "    custom_picker_binary = hyprland-preview-share-picker\n}\n")
+        with mock.patch.dict(os.environ, {"XDPH_CONFIG": conf}):
+            changed, error = self.O.enable_phone_picker()
+            self.assertTrue(changed)
+            self.assertEqual(error, "")
+            text = open(conf).read()
+            self.assertIn(f"custom_picker_binary = {self.O.picker_helper_path()}", text)
+            self.assertIn("allow_token_by_default = true", text)
+            self.assertTrue(self.O.phone_picker_enabled())
+            changed, error = self.O.enable_phone_picker()
+            self.assertFalse(changed)
+            self.assertTrue(self.O.disable_phone_picker())
+            self.assertIn("custom_picker_binary = hyprland-preview-share-picker",
+                          open(conf).read())
+            self.assertFalse(self.O.phone_picker_enabled())
+        missing = os.path.join(os.environ["HOME"], "newdir", "xdph.conf")
+        with mock.patch.dict(os.environ, {"XDPH_CONFIG": missing}):
+            changed, error = self.O.enable_phone_picker()
+            self.assertTrue(changed)
+            self.assertEqual(error, "")
+            body = open(missing).read()
+            self.assertIn("screencopy {", body)
+            self.assertIn(self.O.picker_helper_path(), body)
+
+    def test_request_waits_for_the_phone_and_falls_back_without_one(self):
+        lists = {"outputs": [{"name": "DP-2", "w": 3440, "h": 1440}],
+                 "windows": [{"handle": 123, "class": "helium", "title": "Video"}],
+                 "workspaces": [{"id": 1, "name": "1"}]}
+        # No phone polling: the computer's picker runs immediately.
+        self.assertEqual(self.picker.request(lists), {"useComputer": True})
+        self.picker.note_phone_poll("phone-1")
+        reply = self.picker.request(lists)
+        request_id = reply["id"]
+        snap = self.picker.snapshot()
+        self.assertEqual(snap["id"], request_id)
+        self.assertEqual([o["name"] for o in snap["outputs"]], ["DP-2"])
+        self.assertEqual([w["title"] for w in snap["windows"]], ["Video"])
+        self.assertEqual(self.picker.status(request_id, 0), {"state": "pending"})
+        ok, error = self.picker.choose(request_id, "window:999")
+        self.assertFalse(ok)
+        self.assertEqual(error, "selection not available")
+        ok, error = self.picker.choose(request_id, "screen:DP-2")
+        self.assertTrue(ok, error)
+        self.assertEqual(self.picker.status(request_id, 0),
+                         {"state": "choose", "selection": "screen:DP-2"})
+        self.assertIsNone(self.picker.snapshot())
+        ok, error = self.picker.choose(request_id, "screen:DP-2")
+        self.assertFalse(ok)
+        self.assertEqual(error, "picker request expired")
+
+    def test_restore_token_is_cleared_only_for_the_pipewire_capture(self):
+        import glob as glob_mod
+        scenes = os.path.join(os.environ["XDG_CONFIG_HOME"], "obs-studio",
+                              "basic", "scenes")
+        path = self.write(".config/obs-studio/basic/scenes/Untitled.json", json.dumps({
+            "sources": [
+                {"id": "pipewire-screen-capture-source", "name": "Capture",
+                 "settings": {"RestoreToken": "abc", "ShowCursor": True}},
+                {"id": "pulse_input_capture", "name": "Mic",
+                 "settings": {"RestoreToken": "keep"}},
+            ]
+        }))
+        self.assertEqual(self.O.clear_restore_tokens(), 1)
+        data = json.loads(open(path).read())
+        capture = data["sources"][0]["settings"]
+        self.assertNotIn("RestoreToken", capture)
+        self.assertTrue(capture["ShowCursor"])
+        self.assertEqual(data["sources"][1]["settings"]["RestoreToken"], "keep")
+        self.assertEqual(self.O.clear_restore_tokens(), 0)
+
+    def test_computer_choice_supersede_and_stale_phone(self):
+        lists = {"outputs": [{"name": "DP-2"}], "windows": [], "workspaces": []}
+        self.picker.note_phone_poll("phone-1")
+        first = self.picker.request(lists)["id"]
+        second = self.picker.request(lists)["id"]
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.picker.status(first, 0), {"state": "superseded"})
+        ok, error = self.picker.choose(second, "computer")
+        self.assertTrue(ok, error)
+        self.assertEqual(self.picker.status(second, 0), {"state": "computer"})
+        third = self.picker.request(lists)["id"]
+        self.picker.supersede()
+        self.assertEqual(self.picker.status(third, 0), {"state": "superseded"})
+        fourth = self.picker.request(lists)["id"]
+        # The phone stops polling the OBS page: fall back to the computer.
+        self.picker.last_phone_poll = time.monotonic() - 30
+        self.assertEqual(self.picker.status(fourth, 0), {"state": "computer"})
+        self.assertIsNone(self.picker.snapshot())
+
+
 class ObsHttpTests(TempHome):
     """The /api/obs endpoints through the real request handler."""
 
@@ -932,10 +1066,20 @@ class ObsHttpTests(TempHome):
         self.thread.start()
         self.snapshot = {"available": False, "error": "OBS is not running"}
         self.actions = []
+        self.picker = M._MOD_OBS.ObsPicker()
+
+        def act(payload):
+            if payload.get("action") == "picker_choose":
+                ok, error = self.picker.choose(str(payload.get("id") or ""),
+                                               str(payload.get("choice") or ""))
+                return ok, error, {"available": True, "error": None}
+            self.actions.append(payload)
+            return True, "", {"available": True, "error": None}
+
         self.patches = [
             mock.patch.object(M, "OBS", mock.Mock(
-                snapshot=lambda force=False: dict(self.snapshot),
-                act=lambda payload: (self.actions.append(payload) or (True, "", {"available": True})))),
+                snapshot=lambda force=False: dict(self.snapshot), act=act)),
+            mock.patch.object(M, "PICKER", self.picker),
             mock.patch.object(M._MOD_OBS, "load_settings", side_effect=lambda: {"obs": {"enabled": True}}),
         ]
         for patch in self.patches:
@@ -1012,6 +1156,56 @@ class ObsHttpTests(TempHome):
         # the controls after it replaces its state with the reply.
         self.assertTrue(data["permission"])
         self.assertIn("configured", data)
+
+    def test_picker_offer_is_local_only_and_answered_by_the_phone(self):
+        lists = {"outputs": [{"name": "DP-2", "x": 0, "y": 0, "w": 3440, "h": 1440}],
+                 "windows": [{"handle": 123, "class": "helium", "title": "Video"}],
+                 "workspaces": []}
+        # A paired phone cannot invent picker offers or read the helper queue.
+        status, _ = self.request("POST", "/api/obs/picker/request", lists,
+                                 token=self.phone_token)
+        self.assertEqual(status, 403)
+        status, _ = self.request("GET", "/api/obs/picker/wait?id=x", token=self.phone_token)
+        self.assertEqual(status, 403)
+        # No phone has the OBS page open -> the computer picker is used.
+        status, data = self.request("POST", "/api/obs/picker/request", lists,
+                                    token=self.local_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(data, {"useComputer": True})
+        # Grant this phone OBS control, then let it poll the OBS page.
+        self.request("POST", "/api/device/permissions",
+                     {"device": self.phone_id, "perm": "obs_control", "allow": True},
+                     token=self.local_token)
+        status, data = self.request("GET", "/api/obs", token=self.phone_token)
+        self.assertEqual(status, 200)
+        self.assertIsNone(data["picker"])
+        # The phone polled just above: the offer is routed to the phone.
+        status, data = self.request("POST", "/api/obs/picker/request", lists,
+                                    token=self.local_token)
+        self.assertEqual(status, 200)
+        request_id = data["id"]
+        status, offer = self.request("GET", "/api/obs", token=self.phone_token)
+        self.assertEqual(offer["picker"]["id"], request_id)
+        self.assertEqual(offer["picker"]["windows"][0]["title"], "Video")
+        status, waited = self.request("GET", "/api/obs/picker/wait?id=" + request_id,
+                                      token=self.local_token)
+        self.assertEqual(waited, {"state": "pending"})
+        # Only offered targets are accepted.
+        status, refused = self.request("POST", "/api/obs/action",
+                                       {"action": "picker_choose", "id": request_id,
+                                        "choice": "window:999"}, token=self.phone_token)
+        self.assertEqual(status, 502)
+        self.assertEqual(refused["error"], "selection not available")
+        status, chosen = self.request("POST", "/api/obs/action",
+                                      {"action": "picker_choose", "id": request_id,
+                                       "choice": "screen:DP-2"}, token=self.phone_token)
+        self.assertEqual(status, 200)
+        self.assertIsNone(chosen["picker"])
+        status, result = self.request("GET", "/api/obs/picker/wait?id=" + request_id,
+                                      token=self.local_token)
+        self.assertEqual(result, {"state": "choose", "selection": "screen:DP-2"})
+        status, offer = self.request("GET", "/api/obs", token=self.phone_token)
+        self.assertIsNone(offer["picker"])
 
 
 class ViewerArgsTests(unittest.TestCase):
@@ -1534,11 +1728,20 @@ class ObsTests(TempHome):
         ok, error, _ = O.OBS.act({"action": "transition", "name": "Cut"})
         self.assertTrue(ok, error)
         self.assertIn(("SetCurrentSceneTransition", {"transitionName": "Cut"}), self.obs.calls)
-        # The source picker (whole screen or one window) opens on the computer.
-        ok, error, _ = O.OBS.act({"action": "pick_source"})
+        # Picking a source restarts OBS so the phone-side picker opens cleanly.
+        with mock.patch.object(O, "restart_obs_for_picker", return_value=(True, "")) as restart:
+            ok, error, _ = O.OBS.act({"action": "pick_source"})
         self.assertTrue(ok, error)
-        self.assertIn(("PressInputPropertiesButton", {"inputName": "Screen Capture (PipeWire)",
-                                                       "propertyName": "Reload"}), self.obs.calls)
+        restart.assert_called_once_with()
+        # While live, changing the capture source is refused instead of
+        # cutting the stream or recording.
+        with mock.patch.object(O.OBS, "_read_state", return_value={
+                "streaming": True, "recording": False}), \
+                mock.patch.object(O, "restart_obs_for_picker") as restart:
+            ok, error, _ = O.OBS.act({"action": "pick_source"})
+        self.assertFalse(ok)
+        self.assertIn("Stop streaming or recording", error)
+        restart.assert_not_called()
         ok, error, _ = O.OBS.act({"action": "capture_cursor", "on": False})
         self.assertTrue(ok, error)
         self.assertIn(("SetInputSettings", {"inputName": "Screen Capture (PipeWire)",

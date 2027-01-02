@@ -333,10 +333,17 @@ bağlantı üzerinden yayınlar — adb yok, scrcpy yok.
   ve önizleme sahneleriyle stüdyo modunu ve geçiş tetiklemeyi, sahne
   değiştirmeyi (stüdyo modunda uzun basma önizleme seçer), geçerli program
   sahnesindeki kaynakların görünürlüğünü, ekran yakalamanın imleç düğmesini ve
-  bir **seçici** düğmesini (OBS'nin PipeWire yakalaması tüm masaüstü, tek
-  pencere veya bölge seçimini bilgisayardaki sistem seçicisiyle yaptırır; bu
-  seçici bilgisayarın ekranında açılır ve orada yanıtlanır), ses girişlerinin
-  susturma ve ses düzeyini, sahne geçişini ve süresini, OBS FPS/CPU/atlanan kare
+  bir **seçici** düğmesini gösterir. `omarchy-remote obs on`,
+  xdg-desktop-portal-hyprland'ın kaynak seçicisini (bu eklenti dizinindeki)
+  `omarchy-obs-picker` programına yönlendirir: seçici telefona sorar, böylece
+  OBS sayfasında bilgisayarın ekranları, açık pencereleri ve çalışma alanlarıyla
+  yerel bir **Yakalanacak kaynağı seç** paneli açılır; seçilen ekran veya pencere
+  hemen yakalama kaynağı olur, **Region on computer** ise o isteği bilgisayarın
+  GTK seçicisine devreder. Telefon paneli yalnız OBS sayfası açıkken belirir ve
+  yanıt gelmezse bilgisayardaki seçiciye düşer. Kaynak seçmek OBS'yi yeniden
+  başlatır (yayın veya kayıt sırasında reddedilir), böylece eski portal oturumu
+  seçiciyi engellemez ve kayıtlı geri yükleme anahtarı silinir; OBS yeniden
+  sorar. Ses girişlerinin susturma ve ses düzeyini, sahne geçişini ve süresini, OBS FPS/CPU/atlanan kare
   istatistiklerini gösterir. Oyun çalışırken ikinci ekran, süreyle birlikte bir
   **LIVE/REC** etiketi gösterir ve bu etiket aynı sayfayı açar. OBS çalışmıyor,
   WebSocket sunucusu kapalı veya telefonda `obs_control` yoksa sayfa ne
