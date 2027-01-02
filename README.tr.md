@@ -332,8 +332,7 @@ bağlantı üzerinden yayınlar — adb yok, scrcpy yok.
   duraklatmayı, sanal kamerayı, tekrar tamponunu kaydetmeyi/başlatmayı, program
   ve önizleme sahneleriyle stüdyo modunu ve geçiş tetiklemeyi, sahne
   değiştirmeyi (stüdyo modunda uzun basma önizleme seçer), geçerli program
-  sahnesindeki kaynakların görünürlüğünü, ekran yakalamanın imleç düğmesini ve
-  bir **seçici** düğmesini gösterir. `omarchy-remote obs on`,
+  sahnesindeki kaynakların görünürlüğünü ve bir **seçici** düğmesini gösterir. `omarchy-remote obs on`,
   xdg-desktop-portal-hyprland'ın kaynak seçicisini (bu eklenti dizinindeki)
   `omarchy-obs-picker` programına yönlendirir: seçici telefona sorar, böylece
   OBS sayfasında bilgisayarın ekranları, açık pencereleri ve çalışma alanlarıyla

@@ -1742,11 +1742,6 @@ class ObsTests(TempHome):
         self.assertFalse(ok)
         self.assertIn("Stop streaming or recording", error)
         restart.assert_not_called()
-        ok, error, _ = O.OBS.act({"action": "capture_cursor", "on": False})
-        self.assertTrue(ok, error)
-        self.assertIn(("SetInputSettings", {"inputName": "Screen Capture (PipeWire)",
-                                            "inputSettings": {"ShowCursor": False},
-                                            "overlay": True}), self.obs.calls)
         ok, error, _ = O.OBS.act({"action": "bogus"})
         self.assertFalse(ok)
         self.assertEqual(error, "unknown action")

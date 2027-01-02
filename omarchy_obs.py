@@ -1028,7 +1028,7 @@ class ObsControl:
             # destructive action: the phone must say confirm=true (its dialog).
             if not confirm:
                 return False, "confirmation required", self.snapshot()
-        if action in ("pick_source", "capture_cursor"):
+        if action == "pick_source":
             with self.lock:
                 config = read_obs_config()
                 if not config["serverEnabled"]:
@@ -1057,12 +1057,6 @@ class ObsControl:
                         if not ok:
                             return False, error, self.snapshot(force=True)
                         return True, "", self.snapshot(force=True)
-                    show = bool(payload.get("on", True))
-                    for name in names:
-                        self._request("SetInputSettings", {
-                            "inputName": name,
-                            "inputSettings": {"ShowCursor": show},
-                            "overlay": True})
                     return True, "", self.snapshot(force=True)
                 except ObsError as error:
                     return False, str(error), self.snapshot(force=True)

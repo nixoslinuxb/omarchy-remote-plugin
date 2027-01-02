@@ -346,8 +346,7 @@ the paired connection — no adb, no scrcpy.
   computer refuses an unconfirmed stop), pause recording, virtual camera,
   replay buffer save/start, studio mode with program/preview scenes and
   transition trigger, scene switching (long-press previews in studio mode),
-  source visibility in the current program scene, the screen capture's cursor
-  toggle and a **picker** button. `omarchy-remote obs on` points
+  source visibility in the current program scene and a **picker** button. `omarchy-remote obs on` points
   xdg-desktop-portal-hyprland's source picker at `omarchy-obs-picker` (in this
   plugin directory): the picker asks the phone, so the OBS page shows a native
   **Choose what to capture** panel with the computer's screens, open windows and
